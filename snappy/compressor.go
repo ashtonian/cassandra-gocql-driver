@@ -29,6 +29,11 @@ import "github.com/golang/snappy"
 // SnappyCompressor implements the Compressor interface and can be used to
 // compress incoming and outgoing frames. The snappy compression algorithm
 // aims for very high speeds and reasonable compression.
+//
+// Compression runs on up to GOMAXPROCS goroutines owned by this package,
+// which start when needed and exit when idle, rather than on the goroutine
+// that sends the request: the snappy encoder needs a 64 KiB stack, which every
+// goroutine with a request in flight would otherwise keep.
 type SnappyCompressor struct{}
 
 func (s SnappyCompressor) Name() string {
@@ -47,7 +52,7 @@ func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, e
 	dst = grow(dst, maxLen)
 	// snappy.Encode writes from the start of the slice it is given, and reuses
 	// it only when its length (not its capacity) fits the worst case.
-	encoded := snappy.Encode(dst[oldLen:], src)
+	encoded := encoders.encode(dst[oldLen:], src)
 	return dst[:oldLen+len(encoded)], nil
 }
 
