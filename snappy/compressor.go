@@ -35,12 +35,35 @@ func (s SnappyCompressor) Name() string {
 	return "snappy"
 }
 
+// AppendCompressedWithLength appends the snappy block encoding of src to dst.
+// The block format starts with the uncompressed length, so no separate length
+// prefix is written.
 func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
-	return snappy.Encode(dst, src), nil
+	maxLen := snappy.MaxEncodedLen(len(src))
+	if maxLen < 0 {
+		return nil, snappy.ErrTooLarge
+	}
+	oldLen := len(dst)
+	dst = grow(dst, maxLen)
+	// snappy.Encode writes from the start of the slice it is given, and reuses
+	// it only when its length (not its capacity) fits the worst case.
+	encoded := snappy.Encode(dst[oldLen:], src)
+	return dst[:oldLen+len(encoded)], nil
 }
 
+// AppendDecompressedWithLength decodes the snappy block in src, whose
+// uncompressed length is its own prefix, and appends the result to dst.
 func (s SnappyCompressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, error) {
-	return snappy.Decode(dst, src)
+	n, err := snappy.DecodedLen(src)
+	if err != nil {
+		return nil, err
+	}
+	oldLen := len(dst)
+	dst = grow(dst, n)
+	if _, err := snappy.Decode(dst[oldLen:], src); err != nil {
+		return nil, err
+	}
+	return dst, nil
 }
 
 func (s SnappyCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {
@@ -49,4 +72,15 @@ func (s SnappyCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 
 func (s SnappyCompressor) AppendDecompressed(dst, src []byte, decompressedLength uint32) ([]byte, error) {
 	panic("SnappyCompressor.AppendDecompressed is not supported")
+}
+
+// grow extends b by n bytes, reusing spare capacity when there is enough.
+func grow(b []byte, n int) []byte {
+	oldLen := len(b)
+	if cap(b)-oldLen < n {
+		newBuf := make([]byte, oldLen+n)
+		copy(newBuf, b)
+		b = newBuf
+	}
+	return b[:oldLen+n]
 }

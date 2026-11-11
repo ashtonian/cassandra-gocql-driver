@@ -32,6 +32,9 @@ import (
 	"testing"
 
 	"github.com/golang/snappy"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSnappyCompressor(t *testing.T) {
@@ -61,5 +64,63 @@ func TestSnappyCompressor(t *testing.T) {
 		t.Fatalf("failed to decode '%v' with error %v", val, err)
 	} else if bytes.Compare(expected, res) != 0 {
 		t.Fatal("failed to match the expected decoded value with the result decoded value.")
+	}
+}
+
+func TestSnappyCompressor_AppendsToDst(t *testing.T) {
+	src := bytes.Repeat([]byte("My Test String "), 8)
+	tests := []struct {
+		name string
+		// dst returns a fresh destination so that subtests do not share buffers.
+		dst   func() []byte
+		reuse bool
+	}{
+		{name: "nil dst", dst: func() []byte { return nil }},
+		{name: "dst with data and no spare capacity", dst: func() []byte { return []byte("prefix") }},
+		{
+			name:  "dst with data and enough spare capacity",
+			dst:   func() []byte { return append(make([]byte, 0, 512), "prefix"...) },
+			reuse: true,
+		},
+	}
+
+	c := SnappyCompressor{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dst := tt.dst()
+			compressed, err := c.AppendCompressedWithLength(dst, src)
+			require.NoError(t, err)
+			assert.Equal(t, string(dst), string(compressed[:len(dst)]))
+			assert.Equal(t, snappy.Encode(nil, src), compressed[len(dst):])
+			if tt.reuse {
+				assert.Same(t, &dst[0], &compressed[0])
+			}
+
+			dst = tt.dst()
+			decompressed, err := c.AppendDecompressedWithLength(dst, compressed[len(dst):])
+			require.NoError(t, err)
+			assert.Equal(t, string(dst), string(decompressed[:len(dst)]))
+			assert.Equal(t, src, decompressed[len(dst):])
+			if tt.reuse {
+				assert.Same(t, &dst[0], &decompressed[0])
+			}
+		})
+	}
+}
+
+func TestSnappyCompressor_AppendDecompressedWithLengthCorrupt(t *testing.T) {
+	tests := []struct {
+		name string
+		src  []byte
+	}{
+		{"truncated length", []byte{0xff}},
+		// A 5-byte block whose first element is a copy missing its offset.
+		{"corrupt body", []byte{0x05, 0xff}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := SnappyCompressor{}.AppendDecompressedWithLength([]byte("prefix"), tt.src)
+			assert.ErrorIs(t, err, snappy.ErrCorrupt)
+		})
 	}
 }

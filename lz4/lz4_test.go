@@ -54,6 +54,10 @@ func TestLZ4Compressor(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, decoded)
 
+	decoded, err = c.AppendDecompressedWithLength([]byte("dst"), []byte{0, 0, 0, 0, 5, 7, 8})
+	require.NoError(t, err)
+	require.Equal(t, []byte("dst"), decoded)
+
 	original := []byte("My Test String")
 	encoded, err := c.AppendCompressedWithLength(nil, original)
 	require.NoError(t, err)
@@ -69,10 +73,14 @@ func TestLZ4Compressor_AppendCompressedDecompressed(t *testing.T) {
 	_, err := c.AppendDecompressed(nil, []byte{0, 1, 2, 4, 5}, invalidUncompressedLength)
 	require.EqualError(t, err, "lz4: invalid source or destination buffer too short")
 
+	decoded, err := c.AppendDecompressed([]byte("dst"), []byte{5, 7, 8}, 0)
+	require.NoError(t, err)
+	require.Equal(t, []byte("dst"), decoded)
+
 	original := []byte("My Test String")
 	encoded, err := c.AppendCompressed(nil, original)
 	require.NoError(t, err)
-	decoded, err := c.AppendDecompressed(nil, encoded, uint32(len(original)))
+	decoded, err = c.AppendDecompressed(nil, encoded, uint32(len(original)))
 	require.NoError(t, err)
 	require.Equal(t, original, decoded)
 }
