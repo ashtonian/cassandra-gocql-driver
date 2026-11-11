@@ -25,6 +25,7 @@ import (
 	"context"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -367,14 +368,16 @@ func TestHostConnPoolPickSingleSlotAllocatesNothing(t *testing.T) {
 	assert.Zero(t, allocs)
 }
 
-func newTestSlotSession(t *testing.T, slots, maxRetries int, slotOf func(n int) int, opts ...func(*ClusterConfig)) (*Session, *hostConnPool) {
+// newTestSlotSession connects a session to a server with slots slots. slotOf
+// returns the slot of the server's n-th connection.
+func newTestSlotSession(t *testing.T, slots, maxRetries int, slotOf func(n int, conn net.Conn) int, opts ...func(*ClusterConfig)) (*Session, *hostConnPool) {
 	t.Helper()
 	var accepted atomic.Int32
 	srv := newTestServerOpts{
 		addr:     "127.0.0.1:0",
 		protocol: defaultProto,
-		supported: func(net.Conn) map[string][]string {
-			return testSlotOptions(slotOf(int(accepted.Add(1))-1), slots)
+		supported: func(conn net.Conn) map[string][]string {
+			return testSlotOptions(slotOf(int(accepted.Add(1))-1, conn), slots)
 		},
 	}.newServer(t, context.Background())
 	t.Cleanup(srv.Stop)
@@ -416,7 +419,7 @@ func slotsFilled(pool *hostConnPool) bool {
 // connections in slot 0 before spreading the others over all slots.
 func TestHostConnPoolFillsEverySlot(t *testing.T) {
 	const slots = 4
-	session, pool := newTestSlotSession(t, slots, 10, func(n int) int {
+	session, pool := newTestSlotSession(t, slots, 10, func(n int, _ net.Conn) int {
 		if n < 3 {
 			return 0
 		}
@@ -432,7 +435,7 @@ func TestHostConnPoolFillsEverySlot(t *testing.T) {
 // next connections all land in the slot that is already full, so whole fill
 // rounds make no progress before the last slot is filled.
 func TestHostConnPoolRetriesRoundsThatFillNoSlot(t *testing.T) {
-	session, pool := newTestSlotSession(t, 2, 5, func(n int) int {
+	session, pool := newTestSlotSession(t, 2, 5, func(n int, _ net.Conn) int {
 		if n < 4 {
 			return 0
 		}
@@ -447,7 +450,7 @@ func TestHostConnPoolRetriesRoundsThatFillNoSlot(t *testing.T) {
 // TestHostConnPoolGivesUpWhenNoSlotFills connects to a server that puts every
 // connection in slot 0, so the second slot is never filled.
 func TestHostConnPoolGivesUpWhenNoSlotFills(t *testing.T) {
-	session, pool := newTestSlotSession(t, 2, 3, func(int) int { return 0 }, func(cluster *ClusterConfig) {
+	session, pool := newTestSlotSession(t, 2, 3, func(int, net.Conn) int { return 0 }, func(cluster *ClusterConfig) {
 		cluster.ReconnectInterval = time.Hour
 	})
 
@@ -462,4 +465,94 @@ func TestHostConnPoolGivesUpWhenNoSlotFills(t *testing.T) {
 
 	assert.NoError(t, session.Query("void").Exec(), "the host stays usable through the connections it has")
 	assert.False(t, pool.filling.Load(), "picks do not restart the fill before ReconnectInterval")
+}
+
+// testTargetedDialer records the slot each targeted connection was dialed for,
+// by local port, so that a test server can honor it.
+type testTargetedDialer struct {
+	// reportTargeted is reported as DialedHost.Targeted for targeted dials.
+	reportTargeted bool
+
+	targets       sync.Map // local port -> slot
+	plainDials    atomic.Int32
+	targetedDials atomic.Int32
+}
+
+func (d *testTargetedDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
+	d.plainDials.Add(1)
+	return d.dial(ctx, host, nil)
+}
+
+func (d *testTargetedDialer) DialHostTarget(ctx context.Context, host *HostInfo, target DialTarget) (*DialedHost, error) {
+	d.targetedDials.Add(1)
+	return d.dial(ctx, host, &target)
+}
+
+func (d *testTargetedDialer) dial(ctx context.Context, host *HostInfo, target *DialTarget) (*DialedHost, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", host.ConnectAddressAndPort())
+	if err != nil {
+		return nil, err
+	}
+	if target != nil {
+		d.targets.Store(conn.LocalAddr().(*net.TCPAddr).Port, target.Slot)
+	}
+	return &DialedHost{Conn: conn, Targeted: target != nil && d.reportTargeted}, nil
+}
+
+// targetedSlot returns the slot a server connection was targeted at.
+func (d *testTargetedDialer) targetedSlot(conn net.Conn) (int, bool) {
+	slot, ok := d.targets.Load(conn.RemoteAddr().(*net.TCPAddr).Port)
+	if !ok {
+		return 0, false
+	}
+	return slot.(int), true
+}
+
+func withHostDialer(dialer HostDialer) func(*ClusterConfig) {
+	return func(cluster *ClusterConfig) { cluster.HostDialer = dialer }
+}
+
+// TestHostConnPoolTargetsMissingSlots connects to a server that puts untargeted
+// connections in slot 0 and targeted ones in the slot they target.
+func TestHostConnPoolTargetsMissingSlots(t *testing.T) {
+	const slots = 4
+	dialer := &testTargetedDialer{reportTargeted: true}
+	_, pool := newTestSlotSession(t, slots, 3, func(_ int, conn net.Conn) int {
+		slot, _ := dialer.targetedSlot(conn)
+		return slot
+	}, withHostDialer(dialer))
+
+	assert.Eventually(t, func() bool { return slotsFilled(pool) }, 10*time.Second, time.Millisecond,
+		"every slot is filled: %s", pool)
+	assert.Equal(t, int32(1), dialer.plainDials.Load(), "only the first connection is untargeted")
+	assert.Equal(t, int32(slots-1), dialer.targetedDials.Load(), "one targeted connection per missing slot")
+	assert.Zero(t, pool.untargetedUntil.Load())
+}
+
+// TestHostConnPoolStopsTargetingAfterMiss connects through a dialer that
+// reports its connections as targeted to a server that ignores the targets, as
+// when NAT rewrites source ports.
+func TestHostConnPoolStopsTargetingAfterMiss(t *testing.T) {
+	dialer := &testTargetedDialer{reportTargeted: true}
+	_, pool := newTestSlotSession(t, 2, 3, func(int, net.Conn) int { return 0 }, withHostDialer(dialer),
+		func(cluster *ClusterConfig) { cluster.ReconnectInterval = time.Hour })
+
+	assert.Eventually(t, func() bool { return pool.retryFillAt.Load() != 0 && !pool.filling.Load() },
+		10*time.Second, time.Millisecond, "the fill gives up: %s", pool)
+	assert.Greater(t, pool.untargetedUntil.Load(), time.Now().UnixNano(), "targeting is cooling down")
+	assert.Equal(t, int32(1), dialer.targetedDials.Load(), "the first miss stops targeting")
+	assert.Greater(t, dialer.plainDials.Load(), int32(1), "later connections are untargeted")
+}
+
+// TestHostConnPoolKeepsTargetingAfterUntargetedFallback connects through a
+// dialer that falls back to untargeted connections.
+func TestHostConnPoolKeepsTargetingAfterUntargetedFallback(t *testing.T) {
+	dialer := &testTargetedDialer{reportTargeted: false}
+	_, pool := newTestSlotSession(t, 2, 3, func(int, net.Conn) int { return 0 }, withHostDialer(dialer),
+		func(cluster *ClusterConfig) { cluster.ReconnectInterval = time.Hour })
+
+	assert.Eventually(t, func() bool { return pool.retryFillAt.Load() != 0 && !pool.filling.Load() },
+		10*time.Second, time.Millisecond, "the fill gives up: %s", pool)
+	assert.Zero(t, pool.untargetedUntil.Load(), "untargeted connections do not count as misses")
+	assert.Greater(t, dialer.targetedDials.Load(), int32(1), "every round targets the missing slot")
 }
