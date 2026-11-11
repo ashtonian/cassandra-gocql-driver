@@ -178,6 +178,18 @@ type Conn struct {
 
 	headerBuf [frameHeadSize]byte
 
+	// Buffers owned by the receive loop (recv and everything it calls), which
+	// runs on one goroutine at a time, like headerBuf. They are reused from one
+	// frame to the next.
+	//
+	// recvCompressed holds a compressed v4 frame body until it is decompressed
+	// into the frame's framer.
+	recvCompressed scratchBuffer
+	// segments reads v5 segments.
+	segments segmentReader
+	// segmentFrames reads the frames of a self-contained v5 segment.
+	segmentFrames bytes.Reader
+
 	streams *streams.IDGenerator
 	mu      sync.Mutex
 	// calls stores a map from stream ID to callReq.
@@ -355,7 +367,14 @@ func (s *startupCoordinator) setupConn(ctx context.Context) error {
 	startupCompleted.Store(false)
 
 	startupErr := make(chan error)
+	// readerDone is closed when the reader below returns. The handshake's last
+	// response is handed over before the reader's recv returns: on protocol v5
+	// it may still be finishing the segment that carried it. setupConn waits
+	// for it, so that Conn.serve, started next, is the only goroutine using
+	// the connection's receive buffers.
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		for range s.frameTicker {
 			err := s.conn.recv(ctx, startupCompleted.Load())
 			if err != nil {
@@ -394,6 +413,16 @@ func (s *startupCoordinator) setupConn(ctx context.Context) error {
 		return errors.New("gocql: no response to connection startup within timeout")
 	}
 
+	// The handshake goroutine closes frameTicker once it is done, so the
+	// reader returns as soon as its current recv does. If that recv fails, the
+	// reader reports its error before returning.
+	select {
+	case <-readerDone:
+	case err := <-startupErr:
+		return err
+	case <-ctx.Done():
+		return errors.New("gocql: connection startup did not finish reading within timeout")
+	}
 	return nil
 }
 
@@ -727,7 +756,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	} else if head.stream == -1 {
 		// TODO: handle cassandra event frames, we shouldnt get any currently
 		framer := newFramer(c.compressor, c.version, c.session.types)
-		if err := framer.readFrame(r, &head); err != nil {
+		if err := framer.readFrame(r, &head, &c.recvCompressed); err != nil {
 			return err
 		}
 		go c.session.handleEvent(framer)
@@ -736,7 +765,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 		// reserved stream that we dont use, probably due to a protocol error
 		// or a bug in Cassandra, this should be an error, parse it and return.
 		framer := newFramer(c.compressor, c.version, c.session.types)
-		if err := framer.readFrame(r, &head); err != nil {
+		if err := framer.readFrame(r, &head, &c.recvCompressed); err != nil {
 			return err
 		}
 
@@ -767,7 +796,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 
 	framer := newFramer(c.compressor, c.version, c.session.types)
 
-	err = framer.readFrame(r, &head)
+	err = framer.readFrame(r, &head, &c.recvCompressed)
 	if err != nil {
 		// only net errors should cause the connection to be closed. Though
 		// cassandra returning corrupt frames will be returned here as well.
@@ -805,24 +834,13 @@ func (c *Conn) releaseStream(call *callReq) {
 }
 
 func (c *Conn) recvSegment(ctx context.Context) error {
-	var (
-		frame           []byte
-		isSelfContained bool
-		err             error
-	)
-
 	// Read segment without timeout, as this is being run in a loop waiting for the next segment
 	readTimeout := c.r.GetTimeout()
 	if readTimeout > 0 {
 		c.r.SetTimeout(0)
 	}
 
-	// Read frame based on compression
-	if c.compressor != nil {
-		frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
-	} else {
-		frame, isSelfContained, err = readUncompressedSegment(c.r)
-	}
+	payload, isSelfContained, err := c.segments.read(c.r, c.compressor)
 
 	// Restore timeout for subsequent segment reads in multi-segment frames
 	if readTimeout > 0 {
@@ -834,64 +852,59 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 	}
 
 	if isSelfContained {
-		return c.processAllFramesInSegment(ctx, bytes.NewReader(frame))
+		c.segmentFrames.Reset(payload)
+		return c.processAllFramesInSegment(ctx, &c.segmentFrames)
 	}
 
-	head, err := readHeader(bytes.NewReader(frame), c.headerBuf[:])
-	if err != nil {
+	// The segment starts a frame that continues in the following segments.
+	// They are streamed into the frame's framer as it reads the body, rather
+	// than first assembling the frame in a buffer of its own.
+	frame := &spanningFrameReader{c: c, unread: payload}
+	if err := c.processFrame(ctx, frame); err != nil {
 		return err
 	}
-
-	buf := bytes.NewBuffer(make([]byte, 0, head.length+frameHeadSize))
-	buf.Write(frame)
-
-	// Computing how many bytes of message left to read
-	bytesToRead := head.length - len(frame) + frameHeadSize
-
-	err = c.recvPartialFrames(buf, bytesToRead)
-	if err != nil {
-		return err
+	// processFrame hands body read errors to the request rather than failing
+	// the connection, but a broken segment sequence leaves the connection at
+	// an unknown offset, so it must be closed.
+	if frame.err != nil {
+		return frame.err
 	}
-
-	return c.processFrame(ctx, buf)
+	if len(frame.unread) > 0 {
+		return fmt.Errorf("gocql: %d bytes left in the last segment of a frame that spans segments", len(frame.unread))
+	}
+	return nil
 }
 
-// recvPartialFrames reads proto v5 segments from Conn.r and writes decoded partial frames to dst.
-// It reads data until the bytesToRead is reached.
-// If Conn.compressor is not nil, it processes Compressed Format segments.
-func (c *Conn) recvPartialFrames(dst *bytes.Buffer, bytesToRead int) error {
-	var (
-		read            int
-		frame           []byte
-		isSelfContained bool
-		err             error
-	)
+// spanningFrameReader reads a frame that spans several non-self-contained
+// segments: the rest of the segment that started it, then each following
+// segment as the frame is consumed. Each segment is fully consumed before the
+// next one is read into the connection's segment buffer.
+type spanningFrameReader struct {
+	c      *Conn
+	unread []byte
+	// err is the first error reading a following segment.
+	err error
+}
 
-	for read != bytesToRead {
-		// Read frame based on compression
-		if c.compressor != nil {
-			frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
-		} else {
-			frame, isSelfContained, err = readUncompressedSegment(c.r)
-		}
-		if err != nil {
-			return fmt.Errorf("gocql: failed to read non self-contained frame: %w", err)
-		}
-
-		if isSelfContained {
-			return fmt.Errorf("gocql: received self-contained segment, but expected not")
-		}
-
-		if totalLength := dst.Len() + len(frame); totalLength > dst.Cap() {
-			return fmt.Errorf("gocql: expected partial frame of length %d, got %d", dst.Cap(), totalLength)
-		}
-
-		// Write the frame to the destination writer
-		n, _ := dst.Write(frame)
-		read += n
+func (r *spanningFrameReader) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
 	}
-
-	return nil
+	if len(r.unread) == 0 {
+		payload, isSelfContained, err := r.c.segments.read(r.c.r, r.c.compressor)
+		if err != nil {
+			r.err = fmt.Errorf("gocql: failed to read non self-contained frame: %w", err)
+			return 0, r.err
+		}
+		if isSelfContained {
+			r.err = fmt.Errorf("gocql: received self-contained segment, but expected not")
+			return 0, r.err
+		}
+		r.unread = payload
+	}
+	n := copy(p, r.unread)
+	r.unread = r.unread[n:]
+	return n, nil
 }
 
 func (c *Conn) processAllFramesInSegment(ctx context.Context, r *bytes.Reader) error {

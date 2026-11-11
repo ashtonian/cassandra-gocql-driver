@@ -460,8 +460,11 @@ func (f *framer) payload() {
 	f.flags |= flagCustomPayload
 }
 
-// reads a frame form the wire into the framers buffer
-func (f *framer) readFrame(r io.Reader, head *frameHeader) error {
+// readFrame reads the body described by head from r into the framer's buffer,
+// decompressing it if the frame is compressed. A compressed body is read into
+// compressed first, which may be nil; it is not needed once readFrame returns,
+// so the caller can reuse it for the next frame.
+func (f *framer) readFrame(r io.Reader, head *frameHeader, compressed *scratchBuffer) error {
 	if head.length < 0 {
 		return fmt.Errorf("frame body length can not be less than 0: %d", head.length)
 	} else if head.length > maxFrameSize {
@@ -473,30 +476,38 @@ func (f *framer) readFrame(r io.Reader, head *frameHeader) error {
 		return ErrFrameTooBig
 	}
 
-	if cap(f.readBuffer) >= head.length {
-		f.buf = f.readBuffer[:head.length]
+	isCompressed := f.proto < protoVersion5 && head.flags&flagCompress == flagCompress
+	var body []byte
+	if isCompressed {
+		body = compressed.get(head.length)
 	} else {
-		f.readBuffer = make([]byte, head.length)
-		f.buf = f.readBuffer
+		if cap(f.readBuffer) < head.length {
+			f.readBuffer = make([]byte, head.length)
+		}
+		body = f.readBuffer[:head.length]
 	}
 
 	// assume the underlying reader takes care of timeouts and retries
-	n, err := io.ReadFull(r, f.buf)
+	n, err := io.ReadFull(r, body)
 	if err != nil {
 		return fmt.Errorf("unable to read frame body: read %d/%d bytes: %v", n, head.length, err)
 	}
 
-	if f.proto < protoVersion5 && head.flags&flagCompress == flagCompress {
+	if isCompressed {
 		if f.compres == nil {
 			return NewErrProtocol("no compressor available with compressed frame body")
 		}
 
-		f.buf, err = f.compres.AppendDecompressedWithLength(nil, f.buf)
+		// An empty dst keeps a Compressor that overwrites dst instead of
+		// appending to it correct.
+		body, err = f.compres.AppendDecompressedWithLength(f.readBuffer[:0], body)
 		if err != nil {
 			return err
 		}
+		f.readBuffer = body
 	}
 
+	f.buf = body
 	f.uncompressedBodySize = len(f.buf)
 	f.header = head
 	return nil
@@ -2476,50 +2487,6 @@ const (
 	crc32Size = 4
 )
 
-func readUncompressedSegment(r io.Reader) ([]byte, bool, error) {
-	const (
-		headerSize = 3
-	)
-
-	header := [headerSize + crc24Size]byte{}
-
-	// Read the frame header
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, false, fmt.Errorf("gocql: failed to read uncompressed frame, err: %w", err)
-	}
-
-	// Compute and verify the header CRC24
-	computedHeaderCRC24 := Crc24(header[:headerSize])
-	readHeaderCRC24 := uint32(header[3]) | uint32(header[4])<<8 | uint32(header[5])<<16
-	if computedHeaderCRC24 != readHeaderCRC24 {
-		return nil, false, fmt.Errorf("gocql: crc24 mismatch in frame header, computed: %d, got: %d", computedHeaderCRC24, readHeaderCRC24)
-	}
-
-	// Extract the payload length and self-contained flag
-	headerInt := uint32(header[0]) | uint32(header[1])<<8 | uint32(header[2])<<16
-	payloadLen := int(headerInt & maxSegmentPayloadSize)
-	isSelfContained := (headerInt & (1 << 17)) != 0
-
-	// Read the payload
-	payload := make([]byte, payloadLen)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return nil, false, fmt.Errorf("gocql: failed to read uncompressed frame payload, err: %w", err)
-	}
-
-	// Read and verify the payload CRC32
-	if _, err := io.ReadFull(r, header[:crc32Size]); err != nil {
-		return nil, false, fmt.Errorf("gocql: failed to read payload crc32, err: %w", err)
-	}
-
-	computedPayloadCRC32 := Crc32(payload)
-	readPayloadCRC32 := binary.LittleEndian.Uint32(header[:crc32Size])
-	if computedPayloadCRC32 != readPayloadCRC32 {
-		return nil, false, fmt.Errorf("gocql: payload crc32 mismatch, computed: %d, got: %d", computedPayloadCRC32, readPayloadCRC32)
-	}
-
-	return payload, isSelfContained, nil
-}
-
 func newUncompressedSegment(payload []byte, isSelfContained bool) ([]byte, error) {
 	const (
 		headerSize       = 6
@@ -2628,14 +2595,71 @@ func newCompressedSegment(uncompressedPayload []byte, isSelfContained bool, comp
 	return buf.Bytes(), nil
 }
 
-func readCompressedSegment(r io.Reader, compressor Compressor) ([]byte, bool, error) {
-	const headerSize = 5
-	var (
-		headerBuf [headerSize + crc24Size]byte
-		err       error
-	)
+// segmentReader reads native protocol v5 segments for one connection's
+// receive loop. It reuses its buffers from one segment to the next, so a
+// payload it returns is valid only until the next read. Segment payloads are
+// at most maxSegmentPayloadSize, which bounds the buffers.
+type segmentReader struct {
+	header     [5 + crc24Size]byte
+	payload    []byte
+	compressed []byte
+}
 
-	if _, err = io.ReadFull(r, headerBuf[:]); err != nil {
+// read reads one segment from r, in the compressed format if compressor is
+// set, and returns its payload and whether the segment is self-contained.
+func (s *segmentReader) read(r io.Reader, compressor Compressor) ([]byte, bool, error) {
+	if compressor == nil {
+		return s.readUncompressed(r)
+	}
+	return s.readCompressed(r, compressor)
+}
+
+func (s *segmentReader) readUncompressed(r io.Reader) ([]byte, bool, error) {
+	const headerSize = 3
+	header := s.header[:headerSize+crc24Size]
+
+	// Read the frame header
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, false, fmt.Errorf("gocql: failed to read uncompressed frame, err: %w", err)
+	}
+
+	// Compute and verify the header CRC24
+	computedHeaderCRC24 := Crc24(header[:headerSize])
+	readHeaderCRC24 := uint32(header[3]) | uint32(header[4])<<8 | uint32(header[5])<<16
+	if computedHeaderCRC24 != readHeaderCRC24 {
+		return nil, false, fmt.Errorf("gocql: crc24 mismatch in frame header, computed: %d, got: %d", computedHeaderCRC24, readHeaderCRC24)
+	}
+
+	// Extract the payload length and self-contained flag
+	headerInt := uint32(header[0]) | uint32(header[1])<<8 | uint32(header[2])<<16
+	payloadLen := int(headerInt & maxSegmentPayloadSize)
+	isSelfContained := (headerInt & (1 << 17)) != 0
+
+	// Read the payload
+	s.payload = resizeSegmentBuffer(s.payload, payloadLen)
+	if _, err := io.ReadFull(r, s.payload); err != nil {
+		return nil, false, fmt.Errorf("gocql: failed to read uncompressed frame payload, err: %w", err)
+	}
+
+	// Read and verify the payload CRC32
+	if _, err := io.ReadFull(r, header[:crc32Size]); err != nil {
+		return nil, false, fmt.Errorf("gocql: failed to read payload crc32, err: %w", err)
+	}
+
+	computedPayloadCRC32 := Crc32(s.payload)
+	readPayloadCRC32 := binary.LittleEndian.Uint32(header[:crc32Size])
+	if computedPayloadCRC32 != readPayloadCRC32 {
+		return nil, false, fmt.Errorf("gocql: payload crc32 mismatch, computed: %d, got: %d", computedPayloadCRC32, readPayloadCRC32)
+	}
+
+	return s.payload, isSelfContained, nil
+}
+
+func (s *segmentReader) readCompressed(r io.Reader, compressor Compressor) ([]byte, bool, error) {
+	const headerSize = 5
+	headerBuf := s.header[:headerSize+crc24Size]
+
+	if _, err := io.ReadFull(r, headerBuf); err != nil {
 		return nil, false, err
 	}
 
@@ -2654,32 +2678,44 @@ func readCompressedSegment(r io.Reader, compressor Compressor) ([]byte, bool, er
 	// Self-contained flag
 	selfContained := (headerBuf[4] & 0b100) != 0
 
-	compressedPayload := make([]byte, compressedLen)
-	if _, err = io.ReadFull(r, compressedPayload); err != nil {
+	s.compressed = resizeSegmentBuffer(s.compressed, int(compressedLen))
+	if _, err := io.ReadFull(r, s.compressed); err != nil {
 		return nil, false, fmt.Errorf("gocql: failed to read compressed frame payload, err: %w", err)
 	}
 
-	if _, err = io.ReadFull(r, headerBuf[:crc32Size]); err != nil {
+	if _, err := io.ReadFull(r, headerBuf[:crc32Size]); err != nil {
 		return nil, false, fmt.Errorf("gocql: failed to read payload crc32, err: %w", err)
 	}
 
 	// Ensuring if payload checksum matches
 	readPayloadChecksum := binary.LittleEndian.Uint32(headerBuf[:crc32Size])
-	if computedPayloadChecksum := Crc32(compressedPayload); readPayloadChecksum != computedPayloadChecksum {
+	if computedPayloadChecksum := Crc32(s.compressed); readPayloadChecksum != computedPayloadChecksum {
 		return nil, false, fmt.Errorf("gocql: crc32 mismatch in payload, read: %d, computed: %d", readPayloadChecksum, computedPayloadChecksum)
 	}
 
-	var uncompressedPayload []byte
-	if uncompressedLen > 0 {
-		if uncompressedPayload, err = compressor.AppendDecompressed(nil, compressedPayload, uncompressedLen); err != nil {
-			return nil, false, err
-		}
-		if uint32(len(uncompressedPayload)) != uncompressedLen {
-			return nil, false, fmt.Errorf("gocql: length mismatch after payload decoding, got %d, expected %d", len(uncompressedPayload), uncompressedLen)
-		}
-	} else {
-		uncompressedPayload = compressedPayload
+	// An uncompressed length of 0 means the payload was sent as-is.
+	if uncompressedLen == 0 {
+		return s.compressed, selfContained, nil
 	}
 
-	return uncompressedPayload, selfContained, nil
+	// An empty dst keeps a Compressor that overwrites dst instead of appending
+	// to it correct.
+	payload, err := compressor.AppendDecompressed(s.payload[:0], s.compressed, uncompressedLen)
+	if err != nil {
+		return nil, false, err
+	}
+	if uint32(len(payload)) != uncompressedLen {
+		return nil, false, fmt.Errorf("gocql: length mismatch after payload decoding, got %d, expected %d", len(payload), uncompressedLen)
+	}
+	s.payload = payload
+	return payload, selfContained, nil
+}
+
+// resizeSegmentBuffer returns b with length n, reallocating only if it is too
+// small.
+func resizeSegmentBuffer(b []byte, n int) []byte {
+	if cap(b) < n {
+		return make([]byte, n)
+	}
+	return b[:n]
 }

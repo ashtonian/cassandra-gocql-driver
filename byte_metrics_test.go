@@ -373,13 +373,8 @@ func newByteMetricsConn(t *testing.T, proto byte, compressor Compressor) (*Conn,
 // and decompressed body.
 func readByteMetricsRequest(r io.Reader, proto byte, compressor Compressor) (frameHeader, []byte, error) {
 	if proto == protoVersion5 {
-		var payload []byte
-		var err error
-		if compressor != nil {
-			payload, _, err = readCompressedSegment(r, compressor)
-		} else {
-			payload, _, err = readUncompressedSegment(r)
-		}
+		var segments segmentReader
+		payload, _, err := segments.read(r, compressor)
 		if err != nil {
 			return frameHeader{}, nil, err
 		}
@@ -390,7 +385,7 @@ func readByteMetricsRequest(r io.Reader, proto byte, compressor Compressor) (fra
 		return frameHeader{}, nil, err
 	}
 	request := newFramer(compressor, proto, GlobalTypes)
-	if err := request.readFrame(r, &head); err != nil {
+	if err := request.readFrame(r, &head, nil); err != nil {
 		return frameHeader{}, nil, err
 	}
 	return head, request.buf, nil

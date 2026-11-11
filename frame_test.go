@@ -74,7 +74,7 @@ func TestFuzzBugs(t *testing.T) {
 		}
 
 		framer := newFramer(nil, byte(head.version), GlobalTypes)
-		err = framer.readFrame(r, &head)
+		err = framer.readFrame(r, &head, nil)
 		if err != nil {
 			continue
 		}
@@ -122,7 +122,7 @@ func TestFrameReadTooLong(t *testing.T) {
 		length:  r.Len() - frameHeadSize,
 	}
 
-	err := framer.readFrame(r, &head)
+	err := framer.readFrame(r, &head, nil)
 	if err != ErrFrameTooBig {
 		t.Fatalf("expected to get %v got %v", ErrFrameTooBig, err)
 	}
@@ -368,7 +368,8 @@ func Test_readUncompressedFrame(t *testing.T) {
 				frame = tt.modifyFrame(frame)
 			}
 
-			readFrame, isSelfContained, err := readUncompressedSegment(bytes.NewReader(frame))
+			var segments segmentReader
+			readFrame, isSelfContained, err := segments.read(bytes.NewReader(frame), nil)
 
 			if tt.expectedErr != "" {
 				require.Error(t, err)
@@ -479,7 +480,8 @@ func Test_readCompressedFrame(t *testing.T) {
 				frame = tt.modifyFrameFn(frame)
 			}
 
-			readFrame, selfContained, err := readCompressedSegment(bytes.NewReader(frame), tt.compressor)
+			var segments segmentReader
+			readFrame, selfContained, err := segments.read(bytes.NewReader(frame), tt.compressor)
 
 			switch {
 			case tt.expectedErrorMsg != "":
@@ -1225,4 +1227,41 @@ func TestFramerCopiesBytesThatOutliveTheFrame(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, got)
 	})
+}
+
+func TestReadFrameReusesBuffers(t *testing.T) {
+	body := bytes.Repeat([]byte("row data "), 512)
+	for _, c := range []Compressor{lz4.LZ4Compressor{}, snappy.SnappyCompressor{}} {
+		t.Run(c.Name(), func(t *testing.T) {
+			compressed, err := c.AppendCompressedWithLength(nil, body)
+			require.NoError(t, err)
+			head := frameHeader{flags: flagCompress, length: len(compressed)}
+			r := bytes.NewReader(nil)
+			read := func(f *framer, scratch *scratchBuffer) {
+				r.Reset(compressed)
+				if err := f.readFrame(r, &head, scratch); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			t.Run("a reused framer and scratch do not allocate", func(t *testing.T) {
+				var scratch scratchBuffer
+				f := newFramer(c, protoVersion4, nil)
+				read(f, &scratch)
+				assert.Zero(t, testing.AllocsPerRun(100, func() { read(f, &scratch) }))
+			})
+
+			t.Run("the body does not alias the scratch buffer", func(t *testing.T) {
+				var scratch scratchBuffer
+				first := newFramer(c, protoVersion4, nil)
+				read(first, &scratch)
+				require.Equal(t, body, first.buf)
+				read(newFramer(c, protoVersion4, nil), &scratch)
+				for i := range scratch.buf {
+					scratch.buf[i] = 0xff
+				}
+				assert.Equal(t, body, first.buf)
+			})
+		})
+	}
 }

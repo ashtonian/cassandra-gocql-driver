@@ -292,6 +292,7 @@ func BenchmarkFramerCompressedRead(b *testing.B) {
 			}
 			b.Run("codec="+c.Name()+"/proto=v4/response="+p.name, func(b *testing.B) {
 				r := bytes.NewReader(nil)
+				var scratch scratchBuffer
 				b.ReportAllocs()
 				b.SetBytes(int64(len(p.data)))
 				for i := 0; i < b.N; i++ {
@@ -303,7 +304,7 @@ func BenchmarkFramerCompressedRead(b *testing.B) {
 					}
 					r.Reset(compressed)
 					f := newFramer(c, protoVersion4, nil)
-					if err := f.readFrame(r, &head); err != nil {
+					if err := f.readFrame(r, &head, &scratch); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -321,11 +322,12 @@ func BenchmarkFramerCompressedRead(b *testing.B) {
 			}
 			b.Run("codec="+c.Name()+"/proto=v5/response="+p.name, func(b *testing.B) {
 				r := bytes.NewReader(nil)
+				var segments segmentReader
 				b.ReportAllocs()
 				b.SetBytes(int64(len(p.data)))
 				for i := 0; i < b.N; i++ {
 					r.Reset(segment)
-					if _, _, err := readCompressedSegment(r, c); err != nil {
+					if _, _, err := segments.read(r, c); err != nil {
 						b.Fatal(err)
 					}
 				}

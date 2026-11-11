@@ -1185,13 +1185,14 @@ func (srv *TestServer) serve() {
 		go func(conn net.Conn) {
 			var startupCompleted bool
 			var useProtoV5 bool
+			var segments segmentReader
 
 			defer conn.Close()
 			for !srv.isClosed() {
 				var reader io.Reader = conn
 
 				if useProtoV5 && startupCompleted {
-					frame, _, err := readUncompressedSegment(conn)
+					frame, _, err := segments.read(conn, nil)
 					if err != nil {
 						if errors.Is(err, io.EOF) {
 							return
@@ -1503,7 +1504,7 @@ func (srv *TestServer) readFrame(reader io.Reader) (*framer, error) {
 	}
 	framer := newFramer(nil, srv.protocol, GlobalTypes)
 
-	err = framer.readFrame(reader, &head)
+	err = framer.readFrame(reader, &head, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1636,5 +1637,159 @@ func TestObserveQueryByteMetrics(t *testing.T) {
 			require.Positive(t, observed.BytesTx)
 			require.Equal(t, int64(4), observed.BytesRx) // resultKindVoid
 		})
+	}
+}
+
+func TestRecvSegmentFrameSpanningSegments(t *testing.T) {
+	// A RESULT frame whose body is larger than one segment payload.
+	response, err := newByteMetricsResponse(protoVersion5, nil, 1, 2*maxSegmentPayloadSize)
+	require.NoError(t, err)
+	frame := response.buf
+	first, rest := frame[:maxSegmentPayloadSize], frame[maxSegmentPayloadSize:]
+
+	segment := func(payload []byte, selfContained bool) []byte {
+		s, err := newUncompressedSegment(payload, selfContained)
+		require.NoError(t, err)
+		return s
+	}
+	split := func(payload []byte) [][]byte {
+		var segments [][]byte
+		for len(payload) > maxSegmentPayloadSize {
+			segments = append(segments, segment(payload[:maxSegmentPayloadSize], false))
+			payload = payload[maxSegmentPayloadSize:]
+		}
+		return append(segments, segment(payload, false))
+	}
+
+	corrupt := func(segment []byte) []byte {
+		segment = append([]byte(nil), segment...)
+		segment[len(segment)/2] ^= 0xff
+		return segment
+	}
+
+	tests := []struct {
+		name     string
+		segments [][]byte
+		// closeAfter closes the server's end once the segments are written.
+		closeAfter bool
+		wantErr    string
+		// wantCallErr is whether the waiting request gets an error instead of
+		// the frame.
+		wantCallErr bool
+	}{
+		{
+			name:     "reassembled",
+			segments: append([][]byte{segment(first, false)}, split(rest)...),
+		},
+		{
+			name:        "self-contained segment in the middle",
+			segments:    [][]byte{segment(first, false), segment(rest[:10], true)},
+			wantErr:     "received self-contained segment, but expected not",
+			wantCallErr: true,
+		},
+		{
+			name:        "connection closed in the middle",
+			segments:    [][]byte{segment(first, false)},
+			closeAfter:  true,
+			wantErr:     "failed to read non self-contained frame",
+			wantCallErr: true,
+		},
+		{
+			name:        "corrupt segment in the middle",
+			segments:    [][]byte{segment(first, false), corrupt(segment(rest[:maxSegmentPayloadSize], false))},
+			wantErr:     "payload crc32 mismatch",
+			wantCallErr: true,
+		},
+		{
+			name:     "bytes left after the frame",
+			segments: append([][]byte{segment(first, false)}, split(append(append([]byte(nil), rest...), 1, 2, 3))...),
+			wantErr:  "3 bytes left in the last segment",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, server := newByteMetricsConn(t, protoVersion5, nil)
+			call := &callReq{streamID: 1, resp: make(chan callResp, 1), timeout: make(chan struct{})}
+			c.calls[1] = call
+			// The writer can outlive the subtest, so it gets its own copies.
+			go func(segments [][]byte, closeAfter bool) {
+				for _, s := range segments {
+					if _, err := server.Write(s); err != nil {
+						return
+					}
+				}
+				if closeAfter {
+					server.Close()
+				}
+			}(tt.segments, tt.closeAfter)
+
+			err := c.recv(c.ctx, true)
+			if tt.wantErr != "" {
+				// The connection is at an unknown offset, so recv fails it.
+				require.ErrorContains(t, err, tt.wantErr)
+				resp := <-call.resp
+				if tt.wantCallErr {
+					require.Error(t, resp.err, "the request must not get a partly read frame")
+				} else {
+					require.NoError(t, resp.err)
+				}
+				return
+			}
+			require.NoError(t, err)
+			resp := <-call.resp
+			require.NoError(t, resp.err)
+			require.Equal(t, frame[frameHeadSize:], resp.framer.buf)
+		})
+	}
+}
+
+// TestStartupReaderStopsBeforeServe checks that the goroutine that reads the
+// handshake's responses has stopped before the connection's receive loop
+// starts, since both use the connection's receive buffers. With protocol v5
+// and authentication the handshake ends in segments, read by that goroutine.
+// Run it with -race: an overlap shows up as a data race.
+func TestStartupReaderStopsBeforeServe(t *testing.T) {
+	srv := newTestServerOpts{
+		addr: "127.0.0.1:0", protocol: protoVersion5,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case opStartup:
+				resp.writeHeader(0, opAuthenticate, req.header.stream)
+				resp.writeString("org.apache.cassandra.auth.PasswordAuthenticator")
+			case opAuthResponse:
+				resp.writeHeader(0, opAuthSuccess, req.header.stream)
+				resp.writeBytes(nil)
+			case opPrepare:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindPrepared)
+				resp.writeShortBytes([]byte{1})
+				resp.writeShortBytes([]byte{1}) // result metadata id (v5)
+				resp.writeInt(0)                // prepared metadata flags
+				resp.writeInt(0)                // bound columns
+				resp.writeInt(0)                // partition key columns
+				resp.writeInt(0)                // result metadata flags
+				resp.writeInt(0)                // result columns
+			case opExecute:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+			default:
+				return fmt.Errorf("unexpected opcode %v", req.header.op)
+			}
+			return nil
+		},
+	}.newServer(t, context.Background())
+	defer srv.Stop()
+
+	cluster := testCluster(protoVersion5, srv.Address)
+	cluster.NumConns = 1
+	cluster.Authenticator = PasswordAuthenticator{Username: "user", Password: "password"}
+	db, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer db.Close()
+	for i := 0; i < 10; i++ {
+		require.NoError(t, db.Query("select value from table").Exec())
 	}
 }
