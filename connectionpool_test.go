@@ -124,3 +124,13 @@ func TestHostConnPoolPickDoesNotStartFillWhileFilling(t *testing.T) {
 	})
 	assert.Zero(t, allocs, "Pick must not start a fill goroutine while a fill is running")
 }
+
+func TestHostConnPoolPickAcrossRoundRobinCounterOverflow(t *testing.T) {
+	pool := newBenchHostConnPool(newBenchConns(3))
+	for _, pos := range []uint32{1<<31 - 2, 1<<32 - 2} {
+		pool.pos = pos
+		for i := 0; i < 4; i++ {
+			assert.NotNil(t, benchPick(pool), "pick with the round-robin counter at %d", pool.pos)
+		}
+	}
+}
