@@ -18,8 +18,8 @@
 module github.com/apache/cassandra-gocql-driver/v2
 
 require (
-	github.com/golang/snappy v0.0.3
 	github.com/hailocab/go-hostpool v0.0.0-20160125115350-e80d13ce29ed
+	github.com/klauspost/compress v1.20.4
 	github.com/pierrec/lz4/v4 v4.1.27
 	github.com/rs/zerolog v1.34.0
 	github.com/stretchr/testify v1.9.0
@@ -40,4 +40,4 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-go 1.19
+go 1.25

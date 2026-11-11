@@ -24,11 +24,19 @@
 
 package snappy
 
-import "github.com/golang/snappy"
+import (
+	"slices"
+
+	"github.com/klauspost/compress/s2"
+)
 
 // SnappyCompressor implements the Compressor interface and can be used to
 // compress incoming and outgoing frames. The snappy compression algorithm
 // aims for very high speeds and reasonable compression.
+//
+// It writes the standard snappy block format. It uses the snappy-compatible
+// codec of github.com/klauspost/compress/s2, whose decoder also accepts the
+// S2 extensions of that format.
 type SnappyCompressor struct{}
 
 func (s SnappyCompressor) Name() string {
@@ -39,31 +47,32 @@ func (s SnappyCompressor) Name() string {
 // The block format starts with the uncompressed length, so no separate length
 // prefix is written.
 func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
-	maxLen := snappy.MaxEncodedLen(len(src))
+	maxLen := s2.MaxEncodedLen(len(src))
 	if maxLen < 0 {
-		return nil, snappy.ErrTooLarge
+		return nil, s2.ErrTooLarge
 	}
-	oldLen := len(dst)
-	dst = grow(dst, maxLen)
-	// snappy.Encode writes from the start of the slice it is given, and reuses
-	// it only when its length (not its capacity) fits the worst case.
-	encoded := snappy.Encode(dst[oldLen:], src)
-	return dst[:oldLen+len(encoded)], nil
+	dst = slices.Grow(dst, maxLen)
+	// On amd64 and arm64 s2 keeps its hash tables in pools. The 32 KiB table
+	// github.com/golang/snappy keeps on the stack would leave every goroutine
+	// with a request in flight holding a 64 KiB stack. With maxLen bytes of
+	// spare capacity EncodeSnappy encodes in place.
+	encoded := s2.EncodeSnappy(dst[len(dst):], src)
+	return dst[:len(dst)+len(encoded)], nil
 }
 
 // AppendDecompressedWithLength decodes the snappy block in src, whose
 // uncompressed length is its own prefix, and appends the result to dst.
 func (s SnappyCompressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, error) {
-	n, err := snappy.DecodedLen(src)
+	n, err := s2.DecodedLen(src)
 	if err != nil {
 		return nil, err
 	}
-	oldLen := len(dst)
-	dst = grow(dst, n)
-	if _, err := snappy.Decode(dst[oldLen:], src); err != nil {
+	dst = slices.Grow(dst, n)
+	decoded, err := s2.Decode(dst[len(dst):], src)
+	if err != nil {
 		return nil, err
 	}
-	return dst, nil
+	return dst[:len(dst)+len(decoded)], nil
 }
 
 func (s SnappyCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {
@@ -72,15 +81,4 @@ func (s SnappyCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 
 func (s SnappyCompressor) AppendDecompressed(dst, src []byte, decompressedLength uint32) ([]byte, error) {
 	panic("SnappyCompressor.AppendDecompressed is not supported")
-}
-
-// grow extends b by n bytes, reusing spare capacity when there is enough.
-func grow(b []byte, n int) []byte {
-	oldLen := len(b)
-	if cap(b)-oldLen < n {
-		newBuf := make([]byte, oldLen+n)
-		copy(newBuf, b)
-		b = newBuf
-	}
-	return b[:oldLen+n]
 }

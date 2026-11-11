@@ -31,40 +31,62 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/golang/snappy"
-
+	"github.com/klauspost/compress/s2"
+	"github.com/klauspost/compress/snappy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+// testPayloads spans the input lengths at which the encoder switches to a
+// larger hash table.
+var testPayloads = []struct {
+	name string
+	data []byte
+}{
+	{name: "empty"},
+	{name: "short", data: []byte("My Test String")},
+	{name: "100B", data: queries(100)},
+	{name: "1KiB", data: queries(1 << 10)},
+	{name: "8KiB", data: queries(8 << 10)},
+	{name: "20KiB", data: queries(20 << 10)},
+	{name: "100KiB", data: queries(100 << 10)},
+}
+
+// queries returns n bytes of repeated CQL.
+func queries(n int) []byte {
+	const q = "SELECT * FROM ks.tbl WHERE id = ?; "
+	return bytes.Repeat([]byte(q), n/len(q)+1)[:n]
+}
+
 func TestSnappyCompressor(t *testing.T) {
 	c := SnappyCompressor{}
-	if c.Name() != "snappy" {
-		t.Fatalf("expected name to be 'snappy', got %v", c.Name())
-	}
+	assert.Equal(t, "snappy", c.Name())
 
-	str := "My Test String"
-	//Test Encoding
-	expected := snappy.Encode(nil, []byte(str))
-	if res, err := c.AppendCompressedWithLength(nil, []byte(str)); err != nil {
-		t.Fatalf("failed to encode '%v' with error %v", str, err)
-	} else if bytes.Compare(expected, res) != 0 {
-		t.Fatal("failed to match the expected encoded value with the result encoded value.")
-	}
+	for _, p := range testPayloads {
+		t.Run(p.name, func(t *testing.T) {
+			compressed, err := c.AppendCompressedWithLength(nil, p.data)
+			require.NoError(t, err)
+			// DecodeStrict rejects the S2 extensions, so this checks that the
+			// output is the standard snappy block format Cassandra expects.
+			decoded, err := snappy.DecodeStrict(nil, compressed)
+			require.NoError(t, err)
+			assert.Equal(t, string(p.data), string(decoded))
 
-	val, err := c.AppendCompressedWithLength(nil, []byte(str))
-	if err != nil {
-		t.Fatalf("failed to encode '%v' with error '%v'", str, err)
+			decompressed, err := c.AppendDecompressedWithLength(nil, compressed)
+			require.NoError(t, err)
+			assert.Equal(t, string(p.data), string(decompressed))
+		})
 	}
+}
 
-	//Test Decoding
-	if expected, err := snappy.Decode(nil, val); err != nil {
-		t.Fatalf("failed to decode '%v' with error %v", val, err)
-	} else if res, err := c.AppendDecompressedWithLength(nil, val); err != nil {
-		t.Fatalf("failed to decode '%v' with error %v", val, err)
-	} else if bytes.Compare(expected, res) != 0 {
-		t.Fatal("failed to match the expected decoded value with the result decoded value.")
-	}
+func TestSnappyCompressor_DecompressesReferenceEncoding(t *testing.T) {
+	// Produced by github.com/golang/snappy: a literal, a copy and a literal.
+	compressed := []byte("\x6c\xb0SELECT id, value FROM ks.tbl WHERE id = ?; SE\xc6\x2b\x00\x30 FROM ks.tbl;")
+	want := "SELECT id, value FROM ks.tbl WHERE id = ?; SELECT id, value FROM ks.tbl WHERE id = ?; SELECT id FROM ks.tbl;"
+
+	got, err := SnappyCompressor{}.AppendDecompressedWithLength(nil, compressed)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(got))
 }
 
 func TestSnappyCompressor_AppendsToDst(t *testing.T) {
@@ -91,7 +113,9 @@ func TestSnappyCompressor_AppendsToDst(t *testing.T) {
 			compressed, err := c.AppendCompressedWithLength(dst, src)
 			require.NoError(t, err)
 			assert.Equal(t, string(dst), string(compressed[:len(dst)]))
-			assert.Equal(t, snappy.Encode(nil, src), compressed[len(dst):])
+			decoded, err := snappy.DecodeStrict(nil, compressed[len(dst):])
+			require.NoError(t, err)
+			assert.Equal(t, string(src), string(decoded))
 			if tt.reuse {
 				assert.Same(t, &dst[0], &compressed[0])
 			}
@@ -120,7 +144,7 @@ func TestSnappyCompressor_AppendDecompressedWithLengthCorrupt(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := SnappyCompressor{}.AppendDecompressedWithLength([]byte("prefix"), tt.src)
-			assert.ErrorIs(t, err, snappy.ErrCorrupt)
+			assert.ErrorIs(t, err, s2.ErrCorrupt)
 		})
 	}
 }
