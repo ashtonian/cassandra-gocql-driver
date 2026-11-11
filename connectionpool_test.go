@@ -30,6 +30,8 @@ package gocql
 import (
 	"crypto/tls"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestSetupTLSConfig(t *testing.T) {
@@ -106,4 +108,17 @@ func TestSetupTLSConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHostConnPoolPickDoesNotStartFillWhileFilling(t *testing.T) {
+	pool := newBenchHostConnPool(newBenchConns(1))
+	pool.size = 2
+	pool.filling.Store(true)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if pool.Pick() == nil {
+			t.Fatal("no connection picked")
+		}
+	})
+	assert.Zero(t, allocs, "Pick must not start a fill goroutine while a fill is running")
 }

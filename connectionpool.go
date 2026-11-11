@@ -303,11 +303,13 @@ type hostConnPool struct {
 	port     int
 	size     int
 	keyspace string
-	// protection for conns, closed, filling
-	mu      sync.RWMutex
-	conns   []*Conn
-	closed  bool
-	filling bool
+	// protection for conns, closed
+	mu     sync.RWMutex
+	conns  []*Conn
+	closed bool
+	// filling is set by the single goroutine allowed to fill the pool and
+	// cleared by fillingStopped.
+	filling atomic.Bool
 
 	pos    uint32
 	logger StructuredLogger
@@ -317,7 +319,7 @@ func (h *hostConnPool) String() string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return fmt.Sprintf("[filling=%v closed=%v conns=%v size=%v host=%v]",
-		h.filling, h.closed, len(h.conns), h.size, h.host)
+		h.filling.Load(), h.closed, len(h.conns), h.size, h.host)
 }
 
 func newHostConnPool(session *Session, host *HostInfo, port, size int,
@@ -330,7 +332,6 @@ func newHostConnPool(session *Session, host *HostInfo, port, size int,
 		size:     size,
 		keyspace: keyspace,
 		conns:    make([]*Conn, 0, size),
-		filling:  false,
 		closed:   false,
 		logger:   session.logger,
 	}
@@ -350,8 +351,7 @@ func (pool *hostConnPool) Pick() *Conn {
 
 	size := len(pool.conns)
 	if size < pool.size {
-		// try to fill the pool
-		go pool.fill()
+		pool.requestFill()
 
 		if size == 0 {
 			return nil
@@ -416,47 +416,38 @@ func (pool *hostConnPool) Close() {
 	}
 }
 
-// Fill the connection pool
+// fill establishes the pool's missing connections. When the pool is empty the
+// first connection is made synchronously, so a caller such as addHost returns
+// once the host is usable; the remaining connections are made in the background.
 func (pool *hostConnPool) fill() {
+	if !pool.filling.CompareAndSwap(false, true) {
+		return
+	}
+	pool.runFill()
+}
+
+// requestFill fills the pool in the background unless a fill is already in
+// progress. It is called for every pick from an under-filled pool, so it must not
+// start a goroutine while a fill is running.
+func (pool *hostConnPool) requestFill() {
+	if pool.filling.CompareAndSwap(false, true) {
+		go pool.runFill()
+	}
+}
+
+// runFill must only be called by the goroutine that set pool.filling. The flag
+// is cleared by fillingStopped, or here when there is nothing to fill.
+func (pool *hostConnPool) runFill() {
 	pool.mu.RLock()
-	// avoid filling a closed pool, or concurrent filling
-	if pool.closed || pool.filling {
-		pool.mu.RUnlock()
-		return
-	}
-
-	// determine the filling work to be done
+	closed := pool.closed
 	startCount := len(pool.conns)
-	fillCount := pool.size - startCount
-
-	// avoid filling a full (or overfull) pool
-	if fillCount <= 0 {
-		pool.mu.RUnlock()
-		return
-	}
-
-	// switch from read to write lock
 	pool.mu.RUnlock()
-	pool.mu.Lock()
 
-	// double check everything since the lock was released
-	startCount = len(pool.conns)
-	fillCount = pool.size - startCount
-	if pool.closed || pool.filling || fillCount <= 0 {
-		// looks like another goroutine already beat this
-		// goroutine to the filling
-		pool.mu.Unlock()
+	fillCount := pool.size - startCount
+	if closed || fillCount <= 0 {
+		pool.filling.Store(false)
 		return
 	}
-
-	// ok fill the pool
-	pool.filling = true
-
-	// allow others to access the pool while filling
-	pool.mu.Unlock()
-	// only this goroutine should make calls to fill/empty the pool at this
-	// point until after this routine or its subordinates calls
-	// fillingStopped
 
 	// fill only the first connection synchronously
 	if startCount == 0 {
@@ -513,12 +504,13 @@ func (pool *hostConnPool) fillingStopped(err error) {
 		time.Sleep(time.Duration(rand.Int31n(100)+31) * time.Millisecond)
 	}
 
-	pool.mu.Lock()
-	pool.filling = false
+	pool.mu.RLock()
 	count := len(pool.conns)
+	closed := pool.closed
 	host := pool.host
 	port := pool.port
-	pool.mu.Unlock()
+	pool.mu.RUnlock()
+	pool.filling.Store(false)
 
 	// if we errored and the size is now zero, make sure the host is marked as down
 	// see https://github.com/apache/cassandra-gocql-driver/issues/1614
@@ -528,6 +520,13 @@ func (pool *hostConnPool) fillingStopped(err error) {
 		if pool.session.cfg.ConvictionPolicy.AddFailure(err, host) {
 			pool.session.handleNodeDown(host.ConnectAddress(), port)
 		}
+	}
+
+	// A connection lost while this fill was running had its refill request
+	// absorbed by this fill, so pick it up now. Failed fills are retried by the
+	// next pick instead, after the back-off above.
+	if err == nil && !closed && count < pool.size {
+		pool.requestFill()
 	}
 }
 
@@ -640,7 +639,7 @@ func (pool *hostConnPool) HandleError(conn *Conn, err error, closed bool) {
 			pool.conns[i], pool.conns = pool.conns[len(pool.conns)-1], pool.conns[:len(pool.conns)-1]
 
 			// lost a connection, so fill the pool
-			go pool.fill()
+			pool.requestFill()
 			break
 		}
 	}
