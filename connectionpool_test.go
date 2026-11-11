@@ -112,11 +112,13 @@ func TestSetupTLSConfig(t *testing.T) {
 
 func TestHostConnPoolPickDoesNotStartFillWhileFilling(t *testing.T) {
 	pool := newBenchHostConnPool(newBenchConns(1))
-	pool.size = 2
+	st := *pool.state.Load()
+	st.want = 2
+	pool.state.Store(&st)
 	pool.filling.Store(true)
 
 	allocs := testing.AllocsPerRun(100, func() {
-		if pool.Pick() == nil {
+		if benchPick(pool) == nil {
 			t.Fatal("no connection picked")
 		}
 	})

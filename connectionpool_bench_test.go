@@ -38,15 +38,25 @@ func newBenchConns(n int) []*Conn {
 
 func newBenchHostConnPool(conns []*Conn) *hostConnPool {
 	pool := &hostConnPool{
-		host: &HostInfo{},
-		size: len(conns),
+		host:   &HostInfo{},
+		size:   len(conns),
+		policy: SingleSlotConnPolicy(),
 	}
-	pool.state.Store(&hostPoolState{conns: conns})
+	pool.state.Store(&hostPoolState{
+		layout:  singleSlotLayout{},
+		perSlot: len(conns),
+		want:    len(conns),
+		slots:   [][]*Conn{conns},
+		all:     conns,
+		spares:  make([][]*Conn, 1),
+	})
 	return pool
 }
 
+var benchSelectedHost SelectedHost = &selectedHost{}
+
 func benchPick(pool *hostConnPool) *Conn {
-	return pool.Pick()
+	return pool.Pick(benchSelectedHost, nil)
 }
 
 func BenchmarkHostConnPoolPick(b *testing.B) {
@@ -74,5 +84,25 @@ func BenchmarkHostConnPoolPick(b *testing.B) {
 				}
 			})
 		})
+	}
+}
+
+// BenchmarkHostConnPoolPickPreferredSlot picks for a request routed by token
+// from a pool whose layout prefers the token's slot.
+func BenchmarkHostConnPoolPickPreferredSlot(b *testing.B) {
+	const slots = 8
+	pool := &hostConnPool{host: &HostInfo{}, size: 1, policy: testSlotPolicy{}, logger: nopLoggerSingleton}
+	pool.state.Store(&hostPoolState{want: 1})
+	for slot := 0; slot < slots; slot++ {
+		pool.place(newTestSlotConn(slot, slots))
+	}
+	replica := &tokenSelectedHost{host: pool.host, iter: &tokenAwareHostIter{token: murmur3Token(-4242)}}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if pool.Pick(replica, nil) == nil {
+			b.Fatal("no connection picked")
+		}
 	}
 }

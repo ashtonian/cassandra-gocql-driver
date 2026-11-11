@@ -1068,6 +1068,8 @@ type newTestServerOpts struct {
 
 	customRequestHandler       func(srv *TestServer, reqFrame, respFrame *framer) error
 	dontFailOnProtocolMismatch bool
+	// supported returns the SUPPORTED options sent on conn, when set.
+	supported func(conn net.Conn) map[string][]string
 }
 
 func (nts newTestServerOpts) newServer(t testing.TB, ctx context.Context) *TestServer {
@@ -1095,6 +1097,7 @@ func (nts newTestServerOpts) newServer(t testing.TB, ctx context.Context) *TestS
 
 		customRequestHandler:       nts.customRequestHandler,
 		dontFailOnProtocolMismatch: nts.dontFailOnProtocolMismatch,
+		supported:                  nts.supported,
 	}
 
 	go srv.closeWatch()
@@ -1163,6 +1166,8 @@ type TestServer struct {
 	// customRequestHandler allows overriding the default request handling for testing purposes.
 	customRequestHandler       func(srv *TestServer, reqFrame, respFrame *framer) error
 	dontFailOnProtocolMismatch bool
+	// supported returns the SUPPORTED options sent on a connection, when set.
+	supported func(conn net.Conn) map[string][]string
 }
 
 func (srv *TestServer) closeWatch() {
@@ -1288,7 +1293,11 @@ func (srv *TestServer) process(conn net.Conn, reqFrame *framer, useProtoV5, star
 		respFrame.writeHeader(0, opReady, head.stream)
 	case opOptions:
 		respFrame.writeHeader(0, opSupported, head.stream)
-		respFrame.writeShort(0)
+		if srv.supported != nil {
+			respFrame.writeStringMultiMap(srv.supported(conn))
+		} else {
+			respFrame.writeShort(0)
+		}
 	case opQuery:
 		query, err := reqFrame.readLongString()
 		if err != nil {
