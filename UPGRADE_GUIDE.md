@@ -36,7 +36,7 @@ This guide helps you migrate between major versions of the GoCQL driver. Each ma
 Version 2.0.0 represents a major overhaul of the GoCQL driver with significant API changes, new features, and improvements. This migration requires careful planning and testing.
 
 **Important Prerequisites:**
-- **Minimum Go version**: Go 1.19+
+- **Minimum Go version**: Go 1.19+ up to v2.2.x; Go 1.25+ from the following release, whose snappy compression uses `github.com/klauspost/compress/s2`
 - **Minimum Cassandra version**: 2.1+ (recommended 4.1+ for full feature support)
 - **Supported protocol versions**: 3, 4, 5 (Cassandra 2.1+, versions 1 and 2 are no longer supported)
 
