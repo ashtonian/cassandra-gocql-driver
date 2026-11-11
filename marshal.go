@@ -59,6 +59,10 @@ type Marshaler interface {
 
 // Unmarshaler is the interface implemented by objects that can unmarshal
 // a Cassandra specific description of themselves.
+//
+// The data slice passed to UnmarshalCQL is only valid for the duration of the
+// call: it points into a response buffer that the driver reuses for later
+// responses. Implementations that keep the bytes must copy them.
 type Unmarshaler interface {
 	UnmarshalCQL(info TypeInfo, data []byte) error
 }
@@ -2720,6 +2724,9 @@ type UDTUnmarshaler interface {
 	// UnmarshalUDT will be called for each field in the UDT return by Cassandra,
 	// the implementor should unmarshal the data into the value of their chosing,
 	// for example by calling Unmarshal.
+	//
+	// As with Unmarshaler, data is only valid for the duration of the call
+	// and must be copied to be kept.
 	UnmarshalUDT(name string, info TypeInfo, data []byte) error
 }
 

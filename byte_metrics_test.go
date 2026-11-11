@@ -366,6 +366,7 @@ func newByteMetricsConn(t *testing.T, proto byte, compressor Compressor) (*Conn,
 		session: &Session{types: GlobalTypes}, requestTimeout: time.Second, host: &HostInfo{},
 		logger: &defaultLogger{}, errorHandler: connErrorHandlerFn(func(*Conn, error, bool) {}),
 	}
+	c.initFramerPools()
 	return c, server
 }
 
@@ -485,17 +486,10 @@ func TestByteMetricsSharedSegment(t *testing.T) {
 				require.NoError(t, err)
 				payload = append(payload, response.buf...)
 			}
-			var segment []byte
-			var err error
-			if compressed {
-				segment, err = newCompressedSegment(payload, true, compressor)
-			} else {
-				segment, err = newUncompressedSegment(payload, true)
-			}
-			require.NoError(t, err)
+			segment := encodeTestSegment(t, payload, true, compressor)
 			received := make(chan error, 1)
 			go func() { received <- c.recv(c.ctx, true) }()
-			_, err = server.Write(segment)
+			_, err := server.Write(segment)
 			require.NoError(t, err)
 			require.NoError(t, <-received)
 			for range statements {

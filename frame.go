@@ -25,7 +25,6 @@
 package gocql
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -35,6 +34,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -387,6 +387,18 @@ type framer struct {
 
 	// Body size before compression on writes, or after decompression on reads.
 	uncompressedBodySize int
+
+	// compressed holds the compressed body of a request, or on protocol v5 the
+	// compressed payload of the segment being encoded.
+	compressed []byte
+	// spare is a second request buffer: v5 segments are encoded into it, and it
+	// is then swapped with buf, so both are reused by the framer's next frame.
+	spare []byte
+
+	// pool is where release returns the framer, nil if it was not taken from
+	// a pool. released makes a second release of the same use a no-op.
+	pool     *framerPool
+	released atomic.Bool
 }
 
 func newFramer(compressor Compressor, version byte, r *RegisteredTypes) *framer {
@@ -395,22 +407,31 @@ func newFramer(compressor Compressor, version byte, r *RegisteredTypes) *framer 
 		buf:        buf[:0],
 		readBuffer: buf,
 		types:      r,
+		compres:    compressor,
+		proto:      version & protoVersionMask,
 	}
-	var flags byte
-	if compressor != nil && version < protoVersion5 {
-		flags |= flagCompress
-	}
-
-	version &= protoVersionMask
-
-	f.compres = compressor
-	f.proto = version
-	f.flags = flags
-
-	f.header = nil
-	f.traceID = nil
-
+	f.flags = f.defaultFlags()
 	return f
+}
+
+// defaultFlags returns the flags a new outgoing frame starts with: compressed
+// whenever the connection compresses frames, which protocol v5 does per
+// segment instead.
+func (f *framer) defaultFlags() byte {
+	if f.compres != nil && f.proto < protoVersion5 {
+		return flagCompress
+	}
+	return 0
+}
+
+// release returns f to the pool it was taken from. Neither f nor anything read
+// from it, its buffers included, may be used afterwards. It does nothing for a
+// nil framer, one that was not taken from a pool, or one already released.
+func (f *framer) release() {
+	if f == nil || f.pool == nil || f.released.Swap(true) {
+		return
+	}
+	f.pool.put(f)
 }
 
 type frame interface {
@@ -845,12 +866,17 @@ func (f *framer) finish() error {
 		}
 
 		// TODO: only compress frames which are big enough
-		compressed, err := f.compres.AppendCompressedWithLength(nil, f.buf[frameHeadSize:])
+		//
+		// An empty dst keeps a Compressor that overwrites dst instead of
+		// appending to it correct, so the body is compressed into scratch and
+		// copied back behind the header.
+		var err error
+		f.compressed, err = f.compres.AppendCompressedWithLength(f.compressed[:0], f.buf[frameHeadSize:])
 		if err != nil {
 			return err
 		}
 
-		f.buf = append(f.buf[:frameHeadSize], compressed...)
+		f.buf = append(f.buf[:frameHeadSize], f.compressed...)
 	}
 	length := len(f.buf) - frameHeadSize
 	f.setLength(length)
@@ -2436,50 +2462,48 @@ func (f *framer) writeBytesMap(m map[string][]byte) {
 	}
 }
 
+// prepareModernLayout encodes the frame in f.buf as protocol v5 segments and
+// replaces f.buf with them.
 func (f *framer) prepareModernLayout() error {
 	// Ensure protocol version is V5 or higher
 	if f.proto < protoVersion5 {
 		panic("Modern layout is not supported with version V4 or less")
 	}
 
-	selfContained := true
-
-	var (
-		adjustedBuf []byte
-		tempBuf     []byte
-		err         error
-	)
-
-	// Process the buffer in chunks if it exceeds the max payload size
-	for len(f.buf) > maxSegmentPayloadSize {
-		if f.compres != nil {
-			tempBuf, err = newCompressedSegment(f.buf[:maxSegmentPayloadSize], false, f.compres)
-		} else {
-			tempBuf, err = newUncompressedSegment(f.buf[:maxSegmentPayloadSize], false)
+	frame := f.buf
+	selfContained := len(frame) <= maxSegmentPayloadSize
+	segments := f.spare[:0]
+	for len(frame) > 0 {
+		n := len(frame)
+		if n > maxSegmentPayloadSize {
+			n = maxSegmentPayloadSize
 		}
+		var err error
+		segments, err = f.appendSegment(segments, frame[:n], selfContained)
 		if err != nil {
 			return err
 		}
-
-		adjustedBuf = append(adjustedBuf, tempBuf...)
-		f.buf = f.buf[maxSegmentPayloadSize:]
-		selfContained = false
+		frame = frame[n:]
 	}
 
-	// Process the remaining buffer
-	if f.compres != nil {
-		tempBuf, err = newCompressedSegment(f.buf, selfContained, f.compres)
-	} else {
-		tempBuf, err = newUncompressedSegment(f.buf, selfContained)
-	}
-	if err != nil {
-		return err
-	}
-
-	adjustedBuf = append(adjustedBuf, tempBuf...)
-	f.buf = adjustedBuf
-
+	f.buf, f.spare = segments, f.buf
 	return nil
+}
+
+// appendSegment appends payload to dst as one v5 segment, compressed with the
+// framer's compressor if it has one.
+func (f *framer) appendSegment(dst, payload []byte, selfContained bool) ([]byte, error) {
+	if f.compres == nil {
+		return appendUncompressedSegment(dst, payload, selfContained)
+	}
+	// An empty dst keeps a Compressor that overwrites dst instead of appending
+	// to it correct.
+	var err error
+	f.compressed, err = f.compres.AppendCompressed(f.compressed[:0], payload)
+	if err != nil {
+		return nil, err
+	}
+	return appendCompressedSegment(dst, payload, f.compressed, selfContained)
 }
 
 const (
@@ -2487,20 +2511,15 @@ const (
 	crc32Size = 4
 )
 
-func newUncompressedSegment(payload []byte, isSelfContained bool) ([]byte, error) {
-	const (
-		headerSize       = 6
-		selfContainedBit = 1 << 17
-	)
+// appendUncompressedSegment appends payload to dst as one segment in the
+// uncompressed format.
+func appendUncompressedSegment(dst, payload []byte, isSelfContained bool) ([]byte, error) {
+	const selfContainedBit = 1 << 17
 
 	payloadLen := len(payload)
 	if payloadLen > maxSegmentPayloadSize {
 		return nil, fmt.Errorf("gocql: payload length (%d) exceeds maximum size of %d", payloadLen, maxSegmentPayloadSize)
 	}
-
-	// Create the segment
-	segmentSize := headerSize + payloadLen + crc32Size
-	segment := make([]byte, segmentSize)
 
 	// First 3 bytes: payload length and self-contained flag
 	headerInt := uint32(payloadLen)
@@ -2509,44 +2528,33 @@ func newUncompressedSegment(payload []byte, isSelfContained bool) ([]byte, error
 	}
 
 	// Encode the first 3 bytes as a single little-endian integer
-	segment[0] = byte(headerInt)
-	segment[1] = byte(headerInt >> 8)
-	segment[2] = byte(headerInt >> 16)
+	header := [3]byte{byte(headerInt), byte(headerInt >> 8), byte(headerInt >> 16)}
+	dst = append(dst, header[:]...)
 
-	// Calculate CRC24 for the first 3 bytes of the header
-	crc := Crc24(segment[:3])
+	// CRC24 of the first 3 bytes of the header
+	crc := Crc24(header[:])
+	dst = append(dst, byte(crc), byte(crc>>8), byte(crc>>16))
 
-	// Encode CRC24 into the next 3 bytes of the header
-	segment[3] = byte(crc)
-	segment[4] = byte(crc >> 8)
-	segment[5] = byte(crc >> 16)
-
-	copy(segment[headerSize:], payload) // Copy the payload to the segment
-
-	// Calculate CRC32 for the payload
-	payloadCRC32 := Crc32(payload)
-	binary.LittleEndian.PutUint32(segment[headerSize+payloadLen:], payloadCRC32)
-
-	return segment, nil
+	dst = append(dst, payload...)
+	return binary.LittleEndian.AppendUint32(dst, Crc32(payload)), nil
 }
 
-func newCompressedSegment(uncompressedPayload []byte, isSelfContained bool, compressor Compressor) ([]byte, error) {
+// appendCompressedSegment appends one segment in the compressed format to
+// dst, carrying uncompressed as compressed, or as-is if compressing did not
+// make it smaller.
+func appendCompressedSegment(dst, uncompressed, compressed []byte, isSelfContained bool) ([]byte, error) {
 	const (
 		headerSize       = 5
 		selfContainedBit = 1 << 34
 	)
 
-	uncompressedLen := len(uncompressedPayload)
+	uncompressedLen := len(uncompressed)
 	if uncompressedLen > maxSegmentPayloadSize {
-		return nil, fmt.Errorf("gocql: payload length (%d) exceeds maximum size of %d", uncompressedPayload, maxSegmentPayloadSize)
+		return nil, fmt.Errorf("gocql: payload length (%d) exceeds maximum size of %d", uncompressedLen, maxSegmentPayloadSize)
 	}
 
-	compressedPayload, err := compressor.AppendCompressed(nil, uncompressedPayload)
-	if err != nil {
-		return nil, err
-	}
-
-	compressedLen := len(compressedPayload)
+	payload := compressed
+	compressedLen := len(compressed)
 
 	// Compression is not worth it
 	if uncompressedLen < compressedLen {
@@ -2554,7 +2562,7 @@ func newCompressedSegment(uncompressedPayload []byte, isSelfContained bool, comp
 		// 2.2
 		//  An uncompressed length of 0 signals that the compressed payload
 		//  should be used as-is and not decompressed.
-		compressedPayload = uncompressedPayload
+		payload = uncompressed
 		compressedLen = uncompressedLen
 		uncompressedLen = 0
 	}
@@ -2565,34 +2573,22 @@ func newCompressedSegment(uncompressedPayload []byte, isSelfContained bool, comp
 		combined |= selfContainedBit
 	}
 
-	var headerBuf [headerSize + crc24Size]byte
+	var headerBuf [8]byte
 
 	// Write the combined value into the header buffer
 	binary.LittleEndian.PutUint64(headerBuf[:], combined)
 
-	// Create a buffer with enough capacity to hold the header, compressed payload, and checksums
-	buf := bytes.NewBuffer(make([]byte, 0, headerSize+crc24Size+compressedLen+crc32Size))
-
 	// Write the first 5 bytes of the header (compressed and uncompressed sizes)
-	buf.Write(headerBuf[:headerSize])
+	dst = append(dst, headerBuf[:headerSize]...)
 
-	// Compute and write the CRC24 checksum of the first 5 bytes
+	// Compute and write the CRC24 checksum of the first 5 bytes, little endian
 	headerChecksum := Crc24(headerBuf[:headerSize])
+	dst = append(dst, byte(headerChecksum), byte(headerChecksum>>8), byte(headerChecksum>>16))
 
-	// LittleEndian 3 bytes
-	headerBuf[0] = byte(headerChecksum)
-	headerBuf[1] = byte(headerChecksum >> 8)
-	headerBuf[2] = byte(headerChecksum >> 16)
-	buf.Write(headerBuf[:3])
-
-	buf.Write(compressedPayload)
+	dst = append(dst, payload...)
 
 	// Compute and write the CRC32 checksum of the payload
-	payloadChecksum := Crc32(compressedPayload)
-	binary.LittleEndian.PutUint32(headerBuf[:], payloadChecksum)
-	buf.Write(headerBuf[:4])
-
-	return buf.Bytes(), nil
+	return binary.LittleEndian.AppendUint32(dst, Crc32(payload)), nil
 }
 
 // segmentReader reads native protocol v5 segments for one connection's

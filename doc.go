@@ -517,6 +517,16 @@
 //		}
 //	}
 //
+// The driver also reuses the buffers it reads responses into. Values it
+// unmarshals itself never refer to them, but the data passed to a custom
+// Unmarshaler, UDTUnmarshaler or registered TypeInfo is a view into such a
+// buffer and is only valid for the duration of the call. Copy it to keep it:
+//
+//	func (r *Raw) UnmarshalCQL(info gocql.TypeInfo, data []byte) error {
+//		*r = append((*r)[:0], data...)
+//		return nil
+//	}
+//
 // # Paging
 //
 // The driver supports paging of results with automatic prefetch, see ClusterConfig.PageSize,

@@ -190,6 +190,11 @@ type Conn struct {
 	// segmentFrames reads the frames of a self-contained v5 segment.
 	segmentFrames bytes.Reader
 
+	// readFramers and writeFramers recycle the framers of responses and of
+	// requests; see initFramerPools.
+	readFramers  *framerPool
+	writeFramers *framerPool
+
 	streams *streams.IDGenerator
 	mu      sync.Mutex
 	// calls stores a map from stream ID to callReq.
@@ -294,6 +299,7 @@ func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *
 		writeTimeout:   writeTimeout,
 		requestTimeout: cfg.ConnectTimeout,
 	}
+	c.initFramerPools()
 
 	if err := c.init(ctx, dialedHost); err != nil {
 		cancel()
@@ -302,6 +308,15 @@ func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *
 	}
 
 	return c, nil
+}
+
+// initFramerPools creates the pools that recycle the connection's framers.
+// Each framer they hand out uses the connection's compressor at that time,
+// since the handshake drops it if the server does not support it.
+func (c *Conn) initFramerPools() {
+	compressor := func() Compressor { return c.compressor }
+	c.readFramers = newFramerPool(responseFramers, compressor, c.version, c.session.types)
+	c.writeFramers = newFramerPool(requestFramers, compressor, c.version, c.session.types)
 }
 
 func (c *Conn) init(ctx context.Context, dialedHost *DialedHost) error {
@@ -469,6 +484,7 @@ func (s *startupCoordinator) write(ctx context.Context, frame frameBuilder, star
 	if err != nil {
 		return nil, err
 	}
+	defer framer.release()
 
 	return framer.parseFrame()
 }
@@ -686,6 +702,7 @@ func (c *Conn) heartBeat(ctx context.Context) {
 		}
 
 		resp, err := framer.parseFrame()
+		framer.release()
 		if err != nil {
 			// invalid frame
 			failures++
@@ -755,8 +772,9 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 		return fmt.Errorf("gocql: frame header stream is beyond call expected bounds: %d", head.stream)
 	} else if head.stream == -1 {
 		// TODO: handle cassandra event frames, we shouldnt get any currently
-		framer := newFramer(c.compressor, c.version, c.session.types)
+		framer := c.readFramers.get()
 		if err := framer.readFrame(r, &head, &c.recvCompressed); err != nil {
+			framer.release()
 			return err
 		}
 		go c.session.handleEvent(framer)
@@ -764,7 +782,8 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	} else if head.stream <= 0 {
 		// reserved stream that we dont use, probably due to a protocol error
 		// or a bug in Cassandra, this should be an error, parse it and return.
-		framer := newFramer(c.compressor, c.version, c.session.types)
+		framer := c.readFramers.get()
+		defer framer.release()
 		if err := framer.readFrame(r, &head, &c.recvCompressed); err != nil {
 			return err
 		}
@@ -794,7 +813,7 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 		panic(fmt.Sprintf("call has incorrect streamID: got %d expected %d", call.streamID, head.stream))
 	}
 
-	framer := newFramer(c.compressor, c.version, c.session.types)
+	framer := c.readFramers.get()
 
 	err = framer.readFrame(r, &head, &c.recvCompressed)
 	if err != nil {
@@ -809,9 +828,12 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	// connection has closed. Either way we should never block indefinatly here
 	select {
 	case call.resp <- callResp{framer: framer, err: err}:
+		// The caller owns the framer now.
 	case <-call.timeout:
+		framer.release()
 		c.releaseStream(call)
 	case <-ctx.Done():
+		framer.release()
 	}
 
 	return nil
@@ -1030,7 +1052,7 @@ type contextWriter interface {
 	//
 	// It returns the number of bytes written from p (0 <= n <= len(p)) and any error that caused the write to stop
 	// early. writeContext must return a non-nil error if it returns n < len(p). writeContext must not modify the
-	// data in p, even temporarily.
+	// data in p, even temporarily, and must not reference p after it returns: the caller reuses p for later frames.
 	writeContext(ctx context.Context, p []byte) (n int, err error)
 }
 
@@ -1264,9 +1286,6 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 		return nil, ErrNoStreams
 	}
 
-	// resp is basically a waiting semaphore protecting the framer
-	framer := newFramer(c.compressor, c.version, c.session.types)
-
 	call := &callReq{
 		timeout:  make(chan struct{}),
 		streamID: stream,
@@ -1285,6 +1304,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 	// since closeWithError can try to write a connection close error to call.resp.
 	// If we don't close(call.timeout) or read from call.resp, closeWithError can deadlock.
 
+	framer := c.writeFramers.get()
 	if tracer != nil {
 		framer.trace()
 	}
@@ -1297,6 +1317,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 
 	err := req.buildFrame(framer, stream)
 	if err != nil {
+		framer.release()
 		// closeWithError will block waiting for this stream to either receive a response
 		// or for us to timeout.
 		close(call.timeout)
@@ -1324,6 +1345,8 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 			bm.addTx(framer.uncompressedBodySize)
 		}
 	}
+	// writeContext keeps no reference to the frame once it returns.
+	framer.release()
 	if err != nil {
 		// closeWithError will block waiting for this stream to either receive a response
 		// or for us to timeout, close the timeout chan here. Im not entirely sure
@@ -1378,6 +1401,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 	case resp := <-call.resp:
 		close(call.timeout)
 		if resp.err != nil {
+			resp.framer.release()
 			if !c.Closed() {
 				// if the connection is closed then we cant release the stream,
 				// this is because the request is still outstanding and we have
@@ -1401,6 +1425,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 		if v := resp.framer.header.version.version(); v != c.version {
 			errProtocol := NewErrProtocol("unexpected protocol version in response: got %d expected %d", v, c.version)
 			responseFrame, err := resp.framer.parseFrame()
+			resp.framer.release()
 			if err != nil {
 				c.logger.Warning("Framer error while attempting to parse potential protocol error.",
 					NewLogFieldError("err", err))
@@ -1530,6 +1555,7 @@ func (c *Conn) prepareStatementWithMetrics(ctx context.Context, stmt string, tra
 				c.session.stmtsLRU.remove(stmtCacheKey)
 				return
 			}
+			defer framer.release()
 
 			frame, err := framer.parseFrame()
 			if err != nil {
@@ -1547,8 +1573,7 @@ func (c *Conn) prepareStatementWithMetrics(ctx context.Context, stmt string, tra
 			switch x := frame.(type) {
 			case *resultPreparedFrame:
 				flight.preparedStatment = &preparedStatment{
-					// defensively copy as we will recycle the underlying buffer after we
-					// return.
+					// copy, as the framer's buffer is recycled once we return
 					id:               copyBytes(x.preparedID),
 					resultMetadataID: copyBytes(x.resultMetadataID),
 					// the type info's should _not_ have a reference to the framers read buffer,
@@ -1710,6 +1735,7 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 
 	resp, err := framer.parseFrame()
 	if err != nil {
+		framer.release()
 		iter.err = err
 		return iter
 	}
@@ -1804,6 +1830,7 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 		// is not consistent with regards to its schema.
 		return iter
 	case *RequestErrUnprepared:
+		framer.release()
 		stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, qryOpts.stmt)
 		c.session.stmtsLRU.evictPreparedID(stmtCacheKey, x.StatementId)
 		return c.executeQueryWithMetrics(ctx, q, bm)
@@ -1847,6 +1874,7 @@ func (c *Conn) UseKeyspace(keyspace string) error {
 	if err != nil {
 		return err
 	}
+	defer framer.release()
 
 	resp, err := framer.parseFrame()
 	if err != nil {
@@ -1977,8 +2005,10 @@ func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm
 
 	switch x := resp.(type) {
 	case *resultVoidFrame:
+		framer.release()
 		return iter
 	case *RequestErrUnprepared:
+		framer.release()
 		stmt, found := stmts[string(x.StatementId)]
 		if found {
 			key := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, stmt)

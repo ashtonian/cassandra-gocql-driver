@@ -40,6 +40,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// encodeTestSegment encodes payload as one v5 segment, compressed with
+// compressor if it is set, the way the driver sends it.
+func encodeTestSegment(t testing.TB, payload []byte, selfContained bool, compressor Compressor) []byte {
+	t.Helper()
+	segment, err := newFramer(compressor, protoVersion5, nil).appendSegment(nil, payload, selfContained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return segment
+}
+
 func TestFuzzBugs(t *testing.T) {
 	// these inputs are found using go-fuzz (https://github.com/dvyukov/go-fuzz)
 	// and should cause a panic unless fixed.
@@ -361,8 +372,7 @@ func Test_readUncompressedFrame(t *testing.T) {
 			err := req.buildFrame(framer, 128)
 			require.NoError(t, err)
 
-			frame, err := newUncompressedSegment(framer.buf, true)
-			require.NoError(t, err)
+			frame := encodeTestSegment(t, framer.buf, true, nil)
 
 			if tt.modifyFrame != nil {
 				frame = tt.modifyFrame(frame)
@@ -473,8 +483,7 @@ func Test_readCompressedFrame(t *testing.T) {
 			err := req.buildFrame(framer, 128)
 			require.NoError(t, err)
 
-			frame, err := newCompressedSegment(framer.buf, true, testMockedCompressor{})
-			require.NoError(t, err)
+			frame := encodeTestSegment(t, framer.buf, true, testMockedCompressor{})
 
 			if tt.modifyFrameFn != nil {
 				frame = tt.modifyFrameFn(frame)

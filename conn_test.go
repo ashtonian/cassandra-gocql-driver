@@ -741,6 +741,7 @@ func TestStream0(t *testing.T) {
 		},
 		logger: NewLogger(LogLevelNone),
 	}
+	conn.initFramerPools()
 
 	err := conn.recv(context.Background(), false)
 	if err == nil {
@@ -1474,7 +1475,7 @@ finish:
 	}
 
 	if *useProtoV5 && *startupCompleted {
-		segment, err := newUncompressedSegment(respFrame.buf, true)
+		segment, err := appendUncompressedSegment(nil, respFrame.buf, true)
 		if err == nil {
 			_, err = conn.Write(segment)
 		}
@@ -1543,6 +1544,7 @@ func TestConnProcessAllFramesInSingleSegment(t *testing.T) {
 		session:      &Session{types: GlobalTypes},
 		logger:       &defaultLogger{},
 	}
+	c.initFramerPools()
 
 	call1 := &callReq{
 		timeout:  make(chan struct{}),
@@ -1580,7 +1582,7 @@ func TestConnProcessAllFramesInSingleSegment(t *testing.T) {
 		buf = append(buf, framer1.buf...)
 		buf = append(buf, framer2.buf...)
 
-		uncompressedSegment, err := newUncompressedSegment(buf, true)
+		uncompressedSegment, err := appendUncompressedSegment(nil, buf, true)
 		require.NoError(t, err)
 
 		_, err = client.Write(uncompressedSegment)
@@ -1648,9 +1650,7 @@ func TestRecvSegmentFrameSpanningSegments(t *testing.T) {
 	first, rest := frame[:maxSegmentPayloadSize], frame[maxSegmentPayloadSize:]
 
 	segment := func(payload []byte, selfContained bool) []byte {
-		s, err := newUncompressedSegment(payload, selfContained)
-		require.NoError(t, err)
-		return s
+		return encodeTestSegment(t, payload, selfContained, nil)
 	}
 	split := func(payload []byte) [][]byte {
 		var segments [][]byte
@@ -1792,4 +1792,19 @@ func TestStartupReaderStopsBeforeServe(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		require.NoError(t, db.Query("select value from table").Exec())
 	}
+}
+
+// TestRecvEventFrameBodyReadError checks that an event frame whose body cannot
+// be read fails the connection, which no longer knows where the next frame
+// starts.
+func TestRecvEventFrameBodyReadError(t *testing.T) {
+	c, server := newByteMetricsConn(t, protoVersion4, nil)
+	event, err := newByteMetricsResponse(protoVersion4, nil, -1, 64)
+	require.NoError(t, err)
+	go func() {
+		_, _ = server.Write(event.buf[:len(event.buf)-10])
+		server.Close()
+	}()
+
+	require.ErrorContains(t, c.recv(c.ctx, true), "unable to read frame body")
 }

@@ -202,8 +202,9 @@ func BenchmarkCompressor(b *testing.B) {
 }
 
 // BenchmarkFramerCompressedWrite measures what a connection pays to build one
-// compressed request frame: a new framer per request (as conn.exec does), the
-// QUERY body, and compression of the body (v4) or of its segments (v5).
+// compressed request frame: a framer from the connection's pool (as
+// conn.execInternal takes one), the QUERY body, and compression of the body
+// (v4) or of its segments (v5).
 func BenchmarkFramerCompressedWrite(b *testing.B) {
 	blob := benchSyntheticRows(1 << 20)
 	type request struct {
@@ -235,26 +236,29 @@ func BenchmarkFramerCompressedWrite(b *testing.B) {
 			for _, req := range requests {
 				req, version := req, version
 				params := req.params()
-				build := func() (*framer, error) {
-					f := newFramer(c, version, nil)
+				pool := newFramerPool(requestFramers, fixedCompressor(c), version, nil)
+				// build returns the request's uncompressed body size.
+				build := func() (int, error) {
+					f := pool.get()
+					defer f.release()
 					if err := f.writeQueryFrame(1, req.statement, params, nil); err != nil {
-						return nil, err
+						return 0, err
 					}
 					if version > protoVersion4 {
 						if err := f.prepareModernLayout(); err != nil {
-							return nil, err
+							return 0, err
 						}
 					}
-					return f, nil
+					return f.uncompressedBodySize, nil
 				}
 				name := fmt.Sprintf("codec=%s/proto=v%d/request=%s", c.Name(), version, req.name)
 				b.Run(name, func(b *testing.B) {
-					f, err := build()
+					size, err := build()
 					if err != nil {
 						b.Fatal(err)
 					}
 					b.ReportAllocs()
-					b.SetBytes(int64(f.uncompressedBodySize))
+					b.SetBytes(int64(size))
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
 						if _, err := build(); err != nil {
@@ -268,9 +272,10 @@ func BenchmarkFramerCompressedWrite(b *testing.B) {
 }
 
 // BenchmarkFramerCompressedRead measures what a connection pays to receive
-// one compressed response: a new framer per frame reading and decompressing
-// the body (v4, as conn.recv does), or reading and decompressing one segment
-// (v5, as conn.recvSegment does).
+// one compressed response: a framer from the connection's pool reading and
+// decompressing the body through the connection's scratch buffer (v4, as
+// conn.recv does), or reading and decompressing one segment (v5, as
+// conn.recvSegment does).
 func BenchmarkFramerCompressedRead(b *testing.B) {
 	large := benchSyntheticRows(1 << 20)
 	responses := []benchPayload{
@@ -293,6 +298,7 @@ func BenchmarkFramerCompressedRead(b *testing.B) {
 			b.Run("codec="+c.Name()+"/proto=v4/response="+p.name, func(b *testing.B) {
 				r := bytes.NewReader(nil)
 				var scratch scratchBuffer
+				pool := newFramerPool(responseFramers, fixedCompressor(c), protoVersion4, nil)
 				b.ReportAllocs()
 				b.SetBytes(int64(len(p.data)))
 				for i := 0; i < b.N; i++ {
@@ -303,10 +309,11 @@ func BenchmarkFramerCompressedRead(b *testing.B) {
 						length:  len(compressed),
 					}
 					r.Reset(compressed)
-					f := newFramer(c, protoVersion4, nil)
+					f := pool.get()
 					if err := f.readFrame(r, &head, &scratch); err != nil {
 						b.Fatal(err)
 					}
+					f.release()
 				}
 			})
 		}
@@ -316,10 +323,7 @@ func BenchmarkFramerCompressedRead(b *testing.B) {
 		}
 		for _, p := range segments {
 			p := p
-			segment, err := newCompressedSegment(p.data, true, c)
-			if err != nil {
-				b.Fatal(err)
-			}
+			segment := encodeTestSegment(b, p.data, true, c)
 			b.Run("codec="+c.Name()+"/proto=v5/response="+p.name, func(b *testing.B) {
 				r := bytes.NewReader(nil)
 				var segments segmentReader
@@ -514,6 +518,7 @@ func newBenchQueryConn(b *testing.B, proto byte, compressor Compressor, body []b
 		session: &Session{types: GlobalTypes}, requestTimeout: 10 * time.Second, host: &HostInfo{},
 		logger: &defaultLogger{}, errorHandler: connErrorHandlerFn(func(*Conn, error, bool) {}),
 	}
+	c.initFramerPools()
 	srv, err := newBenchQueryServer(server, proto, compressor, body)
 	if err != nil {
 		b.Fatal(err)

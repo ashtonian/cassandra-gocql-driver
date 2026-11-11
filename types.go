@@ -90,7 +90,8 @@ type TypeInfo interface {
 	Marshal(value interface{}) ([]byte, error)
 
 	// Unmarshal should unmarshal the byte slice into the value for the given
-	// TypeInfo.
+	// TypeInfo. When the driver calls it while reading a response, data is
+	// only valid for the duration of the call and must be copied to be kept.
 	Unmarshal(data []byte, value interface{}) error
 }
 

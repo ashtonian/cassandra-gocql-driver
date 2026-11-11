@@ -407,6 +407,7 @@ func (c *controlConn) registerEvents(conn *Conn) error {
 	if err != nil {
 		return err
 	}
+	defer framer.release()
 
 	frame, err := framer.parseFrame()
 	if err != nil {
@@ -542,6 +543,7 @@ func (c *controlConn) writeFrame(w frameBuilder) (frame, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer framer.release()
 
 	return framer.parseFrame()
 }
