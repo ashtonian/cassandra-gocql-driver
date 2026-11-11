@@ -948,7 +948,13 @@ func (f *framer) readParam(param interface{}) (interface{}, error) {
 	case byte:
 		return f.readByte()
 	case []byte:
-		return f.readShortBytes()
+		// Type parameters are cached with prepared statement metadata, which
+		// outlives the frame.
+		b, err := f.readShortBytes()
+		if err != nil {
+			return nil, err
+		}
+		return copyBytes(b), nil
 	case int:
 		return f.readInt()
 	case []string:
@@ -1606,7 +1612,7 @@ func (a *authSuccessFrame) String() string {
 }
 
 func (f *framer) parseAuthSuccessFrame() (frame, error) {
-	b, err := f.readBytes()
+	b, err := f.readBytesCopy()
 	if err != nil {
 		return nil, err
 	}
@@ -1627,7 +1633,7 @@ func (a *authChallengeFrame) String() string {
 }
 
 func (f *framer) parseAuthChallengeFrame() (frame, error) {
-	b, err := f.readBytes()
+	b, err := f.readBytesCopy()
 	if err != nil {
 		return nil, err
 	}
@@ -2170,6 +2176,16 @@ func (f *framer) readBytes() ([]byte, error) {
 	return l, nil
 }
 
+// readBytesCopy is readBytes for values that are handed to code which may keep
+// them after the frame's buffer is reused. A null value stays nil.
+func (f *framer) readBytesCopy() ([]byte, error) {
+	b, err := f.readBytes()
+	if b == nil || err != nil {
+		return b, err
+	}
+	return copyBytes(b), nil
+}
+
 func (f *framer) readShortBytes() ([]byte, error) {
 	size, err := f.readShort()
 	if err != nil {
@@ -2238,7 +2254,7 @@ func (f *framer) readBytesMap() (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		m[k], err = f.readBytes()
+		m[k], err = f.readBytesCopy()
 		if err != nil {
 			return nil, err
 		}

@@ -1949,7 +1949,8 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 }
 
 // GetCustomPayload returns any parsed custom payload results if given in the
-// response from Cassandra. Note that the result is not a copy.
+// response from Cassandra. The values are copies, so they stay valid after the
+// Iter is closed.
 //
 // This additional feature of CQL Protocol v4
 // allows additional results and query information to be returned by

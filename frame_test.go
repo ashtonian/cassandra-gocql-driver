@@ -1147,3 +1147,82 @@ func TestParseErrorFrameAllGenericCodes(t *testing.T) {
 		})
 	}
 }
+
+// TestFramerCopiesBytesThatOutliveTheFrame checks that values handed to code
+// which may keep them after the response is consumed (custom payloads,
+// authenticators, cached type info) do not alias the frame's buffer, which is
+// reused for later frames.
+func TestFramerCopiesBytesThatOutliveTheFrame(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(f *framer)
+		read  func(f *framer) ([]byte, error)
+	}{
+		{
+			name:  "custom payload value",
+			write: func(f *framer) { f.writeBytesMap(map[string][]byte{"key": []byte("payload")}) },
+			read: func(f *framer) ([]byte, error) {
+				m, err := f.readBytesMap()
+				return m["key"], err
+			},
+		},
+		{
+			name:  "auth challenge",
+			write: func(f *framer) { f.writeBytes([]byte("challenge")) },
+			read: func(f *framer) ([]byte, error) {
+				frame, err := f.parseAuthChallengeFrame()
+				if err != nil {
+					return nil, err
+				}
+				return frame.(*authChallengeFrame).data, nil
+			},
+		},
+		{
+			name:  "auth success",
+			write: func(f *framer) { f.writeBytes([]byte("success")) },
+			read: func(f *framer) ([]byte, error) {
+				frame, err := f.parseAuthSuccessFrame()
+				if err != nil {
+					return nil, err
+				}
+				return frame.(*authSuccessFrame).data, nil
+			},
+		},
+		{
+			name:  "type info byte parameter",
+			write: func(f *framer) { f.writeShortBytes([]byte("param")) },
+			read: func(f *framer) ([]byte, error) {
+				v, err := f.readParam([]byte(nil))
+				if err != nil {
+					return nil, err
+				}
+				return v.([]byte), nil
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFramer(nil, protoVersion4, nil)
+			f.header = &frameHeader{}
+			tt.write(f)
+			body := f.buf
+
+			got, err := tt.read(f)
+			require.NoError(t, err)
+			want := append([]byte(nil), got...)
+			for i := range body {
+				body[i] = 0xff
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+
+	t.Run("null value stays nil", func(t *testing.T) {
+		f := newFramer(nil, protoVersion4, nil)
+		f.writeBytes(nil)
+		got, err := f.readBytesCopy()
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+}
