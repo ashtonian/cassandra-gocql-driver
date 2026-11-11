@@ -30,7 +30,9 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"runtime/metrics"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -543,6 +545,30 @@ func newBenchQueryConn(b *testing.B, proto byte, compressor Compressor, body []b
 	return c
 }
 
+// benchQuery runs one SELECT on conn and reads every row of the result
+// through an Iter, as an application would.
+func benchQuery(conn *Conn) error {
+	framer, err := conn.execWithMetrics(conn.ctx, &writeQueryFrame{
+		statement: benchSelectStatement, params: *benchSelectParams(),
+	}, nil, nil)
+	if err != nil {
+		return err
+	}
+	frame, err := framer.parseFrame()
+	if err != nil {
+		return err
+	}
+	rows, ok := frame.(*resultRowsFrame)
+	if !ok {
+		return fmt.Errorf("unexpected response %T: %v", frame, frame)
+	}
+	iter := &Iter{framer: framer, meta: rows.meta, numRows: rows.numRows}
+	var value []byte
+	for iter.Scan(&value) {
+	}
+	return iter.Close()
+}
+
 // BenchmarkConnCompressedQuery measures a whole compressed request/response
 // round trip on one connection: building and compressing the request,
 // receiving and decompressing the response, and reading every row through an
@@ -569,27 +595,7 @@ func BenchmarkConnCompressedQuery(b *testing.B) {
 				name := fmt.Sprintf("codec=%s/proto=v%d/response=%s", c.Name(), version, resp.name)
 				b.Run(name, func(b *testing.B) {
 					conn := newBenchQueryConn(b, version, c, resp.body)
-					query := func() error {
-						framer, err := conn.execWithMetrics(conn.ctx, &writeQueryFrame{
-							statement: benchSelectStatement, params: *benchSelectParams(),
-						}, nil, nil)
-						if err != nil {
-							return err
-						}
-						frame, err := framer.parseFrame()
-						if err != nil {
-							return err
-						}
-						rows, ok := frame.(*resultRowsFrame)
-						if !ok {
-							return fmt.Errorf("unexpected response %T: %v", frame, frame)
-						}
-						iter := &Iter{framer: framer, meta: rows.meta, numRows: rows.numRows}
-						var value []byte
-						for iter.Scan(&value) {
-						}
-						return iter.Close()
-					}
+					query := func() error { return benchQuery(conn) }
 					if err := query(); err != nil {
 						b.Fatal(err)
 					}
@@ -610,4 +616,116 @@ func BenchmarkConnCompressedQuery(b *testing.B) {
 			}
 		}
 	}
+}
+
+// BenchmarkConnCompressedFanOut reproduces the workload reported in #1617: a
+// burst of 20,000 concurrent small queries on one connection, each returning
+// about 2.5 KiB. Per burst it reports the bytes allocated and the garbage
+// collections run, and over the whole run the peak size of the heap, of
+// goroutine stacks, and of the memory the Go runtime held from the OS (heap,
+// stacks and runtime metadata, an upper bound on its share of RSS).
+func BenchmarkConnCompressedFanOut(b *testing.B) {
+	const fanOut = 20000
+	body := benchRowsResultBody(10, 256)
+
+	for _, codec := range benchCodecs {
+		c := codec.compressor
+		versions := []byte{protoVersion4}
+		if codec.segments {
+			versions = append(versions, protoVersion5)
+		}
+		for _, version := range versions {
+			version := version
+			b.Run(fmt.Sprintf("codec=%s/proto=v%d", c.Name(), version), func(b *testing.B) {
+				conn := newBenchQueryConn(b, version, c, body)
+				if err := benchQuery(conn); err != nil {
+					b.Fatal(err)
+				}
+
+				peaks := newRuntimeMemoryPeaks()
+				before := readRuntimeCounters()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					var wg sync.WaitGroup
+					wg.Add(fanOut)
+					for j := 0; j < fanOut; j++ {
+						go func() {
+							defer wg.Done()
+							if err := benchQuery(conn); err != nil {
+								b.Error(err)
+							}
+						}()
+					}
+					wg.Wait()
+				}
+				b.StopTimer()
+				after := readRuntimeCounters()
+				heap, stacks, footprint := peaks.stop()
+
+				b.ReportMetric(float64(after.allocBytes-before.allocBytes)/float64(b.N), "alloc-B/burst")
+				b.ReportMetric(float64(after.gcCycles-before.gcCycles)/float64(b.N), "gcs/burst")
+				b.ReportMetric(float64(heap), "peak-heap-B")
+				b.ReportMetric(float64(stacks), "peak-stacks-B")
+				b.ReportMetric(float64(footprint), "peak-footprint-B")
+			})
+		}
+	}
+}
+
+type runtimeCounters struct {
+	allocBytes uint64
+	gcCycles   uint64
+}
+
+func readRuntimeCounters() runtimeCounters {
+	samples := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}, {Name: "/gc/cycles/total:gc-cycles"}}
+	metrics.Read(samples)
+	return runtimeCounters{allocBytes: samples[0].Value.Uint64(), gcCycles: samples[1].Value.Uint64()}
+}
+
+// runtimeMemoryPeaks samples the runtime's memory use every millisecond and
+// keeps the largest values seen.
+type runtimeMemoryPeaks struct {
+	done                    chan struct{}
+	stopped                 chan struct{}
+	heap, stacks, footprint uint64
+}
+
+func newRuntimeMemoryPeaks() *runtimeMemoryPeaks {
+	p := &runtimeMemoryPeaks{done: make(chan struct{}), stopped: make(chan struct{})}
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	go func() {
+		defer close(p.stopped)
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			metrics.Read(samples)
+			if heap := samples[0].Value.Uint64(); heap > p.heap {
+				p.heap = heap
+			}
+			if stacks := samples[1].Value.Uint64(); stacks > p.stacks {
+				p.stacks = stacks
+			}
+			if footprint := samples[2].Value.Uint64() - samples[3].Value.Uint64(); footprint > p.footprint {
+				p.footprint = footprint
+			}
+			select {
+			case <-p.done:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return p
+}
+
+func (p *runtimeMemoryPeaks) stop() (heap, stacks, footprint uint64) {
+	close(p.done)
+	<-p.stopped
+	return p.heap, p.stacks, p.footprint
 }
