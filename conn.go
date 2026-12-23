@@ -1715,25 +1715,7 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 			//      changed resultset metadata with the Metadata_changed flag, the reported new
 			//      resultset metadata must be used in subsequent executions
 			stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, qryOpts.stmt)
-			oldInflight, ok := c.session.stmtsLRU.get(stmtCacheKey)
-			if ok {
-				newInflight := &inflightPrepare{
-					done: make(chan struct{}),
-					preparedStatment: &preparedStatment{
-						id:               oldInflight.preparedStatment.id,
-						resultMetadataID: x.meta.newMetadataID,
-						request:          oldInflight.preparedStatment.request,
-						response:         x.meta,
-					},
-				}
-				// The driver should close this done to avoid deadlocks of
-				// other subsequent requests
-				close(newInflight.done)
-				c.session.stmtsLRU.add(stmtCacheKey, newInflight)
-				// Updating info to ensure the code is looking at the updated
-				// version of the prepared statement
-				info = newInflight.preparedStatment
-			}
+			c.session.stmtsLRU.updateResultMetadata(stmtCacheKey, x.meta)
 		}
 		iter.meta = x.meta
 		iter.framer = framer

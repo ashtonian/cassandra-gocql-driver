@@ -557,6 +557,69 @@ func TestSpeculativeExecution(t *testing.T) {
 	}
 }
 
+func TestResultMetadataChangedDuringPrepare(t *testing.T) {
+	const stmt = "SELECT a FROM ks.tbl"
+	preparing := &inflightPrepare{done: make(chan struct{})}
+	defer close(preparing.done)
+	var startPreparing atomic.Value // func(), called by the server while it executes the statement
+
+	writeColumns := func(resp *framer) {
+		resp.writeString("ks")
+		resp.writeString("tbl")
+		resp.writeString("a")
+		resp.writeShort(uint16(TypeInt))
+	}
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion5,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup:
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case opPrepare:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindPrepared)
+				resp.writeShortBytes([]byte("id"))
+				resp.writeShortBytes([]byte("old"))
+				resp.writeInt(0) // flags of the request
+				resp.writeInt(0) // columns
+				resp.writeInt(0) // partition key columns
+				resp.writeInt(int32(flagGlobalTableSpec))
+				resp.writeInt(1)
+				writeColumns(resp)
+			case opExecute:
+				startPreparing.Load().(func())()
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindRows)
+				resp.writeInt(int32(flagGlobalTableSpec | flagMetaDataChanged))
+				resp.writeInt(1)
+				resp.writeShortBytes([]byte("new"))
+				writeColumns(resp)
+				resp.writeInt(1) // rows
+				resp.writeBytes([]byte{0, 0, 0, 7})
+			}
+			return nil
+		},
+	}.newServer(t, context.Background())
+	defer srv.Stop()
+
+	db, err := newTestSession(protoVersion5, srv.Address)
+	require.NoError(t, err)
+	defer db.Close()
+	key := db.stmtsLRU.keyFor(db.ring.allHosts()[0].HostID(), "", stmt)
+	startPreparing.Store(func() { db.stmtsLRU.add(key, preparing) })
+
+	var a int
+	require.NotPanics(t, func() { err = db.Query(stmt).Scan(&a) })
+	require.NoError(t, err)
+	require.Equal(t, 7, a)
+	cached, _ := db.stmtsLRU.get(key)
+	require.Same(t, preparing, cached)
+}
+
 // This tests that the policy connection pool handles SSL correctly
 func TestPolicyConnPoolSSL(t *testing.T) {
 	srv := NewSSLTestServer(t, defaultProto, context.Background())
