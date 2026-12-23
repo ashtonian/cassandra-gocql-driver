@@ -160,3 +160,38 @@ func TestControlConnWriteErrorDuringRingRefresh(t *testing.T) {
 	require.NoError(t, refresh())
 	db.Close()
 }
+
+// unixAddrDialer dials connections that look like they were made to a Unix socket.
+type unixAddrDialer struct {
+	net.Dialer
+}
+
+type unixAddrConn struct {
+	net.Conn
+}
+
+func (unixAddrConn) RemoteAddr() net.Addr { return &net.UnixAddr{Name: "/tmp/cql.sock", Net: "unix"} }
+
+func (d *unixAddrDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return unixAddrConn{conn}, nil
+}
+
+func TestControlConnNotTCP(t *testing.T) {
+	srv := newControlTestServer(t, context.Background())
+	defer srv.Stop()
+
+	cluster := NewCluster(srv.Address)
+	cluster.ProtoVersion = protoVersion4
+	cluster.Metadata.CacheMode = Disabled
+	cluster.Dialer = &unixAddrDialer{}
+	require.NotPanics(t, func() {
+		db, err := cluster.CreateSession()
+		require.NoError(t, err)
+		defer db.Close()
+		require.Equal(t, srv.Address, db.ring.allHosts()[0].ConnectAddressAndPort())
+	})
+}
