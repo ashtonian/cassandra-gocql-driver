@@ -360,6 +360,12 @@ func (c *controlConn) setupConn(conn *Conn, sessionInit bool) error {
 
 	c.conn.Store(ch)
 
+	// close sets the state before it closes the current connection, so either it
+	// or the check here sees this connection.
+	if atomic.LoadInt32(&c.state) == controlConnClosing {
+		return ErrSessionClosed
+	}
+
 	c.session.logger.Info("Control connection connected to host.",
 		NewLogFieldIP("host_addr", host.ConnectAddress()), NewLogFieldString("host_id", host.HostID()),
 		NewLogFieldInt("protocol_version", c.session.cfg.ProtoVersion))
@@ -429,6 +435,9 @@ func (c *controlConn) reconnect() {
 
 	_, err := c.attemptReconnect()
 
+	if c.session.ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		c.session.logger.Error("Unable to reconnect control connection.",
 			NewLogFieldError("err", err))
@@ -464,7 +473,7 @@ func (c *controlConn) attemptReconnect() (*Conn, error) {
 
 	conn, err := c.attemptReconnectToAnyOfHosts(hosts)
 
-	if conn != nil {
+	if conn != nil || c.session.ctx.Err() != nil {
 		return conn, err
 	}
 
@@ -483,6 +492,9 @@ func (c *controlConn) attemptReconnectToAnyOfHosts(hosts []*HostInfo) (*Conn, er
 	var conn *Conn
 	var err error
 	for _, host := range hosts {
+		if c.session.ctx.Err() != nil {
+			return nil, ErrSessionClosed
+		}
 		conn, err = c.session.connect(c.session.ctx, host, c)
 		if err != nil {
 			c.session.logger.Info("During reconnection, control connection failed to establish a connection to host.",
@@ -618,8 +630,8 @@ func (c *controlConn) awaitSchemaAgreementWithTimeout(timeout time.Duration) err
 }
 
 func (c *controlConn) close() {
-	if atomic.CompareAndSwapInt32(&c.state, controlConnStarted, controlConnClosing) {
-		c.quit <- struct{}{}
+	if atomic.SwapInt32(&c.state, controlConnClosing) != controlConnClosing {
+		close(c.quit)
 	}
 
 	ch := c.getConn()
