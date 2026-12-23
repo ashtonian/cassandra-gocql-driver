@@ -3028,3 +3028,44 @@ func BenchmarkUnmarshal_TupleInterfaces(b *testing.B) {
 		}
 	}
 }
+
+func TestVectorTypeInvalidDimensions(t *testing.T) {
+	for _, dim := range []string{"0", "-3", "abc", "99999999999999999999"} {
+		_, err := GlobalTypes.typeInfoFromString(protoVersion4, "org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FloatType, "+dim+")")
+		require.Error(t, err, dim)
+	}
+}
+
+func TestVectorUnmarshalMalformed(t *testing.T) {
+	text := varcharLikeTypeInfo{typ: TypeVarchar}
+	textOfLength := func(n uint64) []byte {
+		buf := &bytes.Buffer{}
+		writeUnsignedVInt(buf, n)
+		buf.WriteByte('x')
+		return buf.Bytes()
+	}
+
+	tests := []struct {
+		name string
+		typ  VectorType
+		data []byte
+		dest interface{}
+	}{
+		{"no dimensions", VectorType{SubType: floatTypeInfo{}, Dimensions: 0}, []byte{1, 2}, new([]float32)},
+		{"negative dimensions", VectorType{SubType: floatTypeInfo{}, Dimensions: -3}, []byte{1, 2}, new([]float32)},
+		{"more dimensions than bytes", VectorType{SubType: floatTypeInfo{}, Dimensions: 1 << 16}, []byte{1, 2}, new([]float32)},
+		{"more dimensions than bytes in an array", VectorType{SubType: intTypeInfo{}, Dimensions: 3}, []byte{1, 2}, new([3]int)},
+		{"bytes left over", VectorType{SubType: intTypeInfo{}, Dimensions: 3}, make([]byte, 13), new([]int)},
+		{"element longer than the value", VectorType{SubType: text, Dimensions: 1}, textOfLength(2), new([]string)},
+		{"element length over math.MaxInt32", VectorType{SubType: text, Dimensions: 1}, textOfLength(1 << 32), new([]string)},
+		{"element length over math.MaxInt64", VectorType{SubType: text, Dimensions: 1}, textOfLength(1 << 63), new([]string)},
+		{"element length math.MaxUint64", VectorType{SubType: text, Dimensions: 1}, textOfLength(math.MaxUint64), new(interface{})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				require.Error(t, Unmarshal(tt.typ, tt.data, tt.dest))
+			})
+		})
+	}
+}
