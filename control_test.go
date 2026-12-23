@@ -195,3 +195,96 @@ func TestControlConnNotTCP(t *testing.T) {
 		require.Equal(t, srv.Address, db.ring.allHosts()[0].ConnectAddressAndPort())
 	})
 }
+
+// blockingHostDialer blocks until the context is done once block is set.
+type blockingHostDialer struct {
+	HostDialer
+	block   atomic.Bool
+	blocked chan struct{}
+}
+
+func (d *blockingHostDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
+	if d.block.Load() {
+		select {
+		case d.blocked <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return d.HostDialer.DialHost(ctx, host)
+}
+
+func TestSessionCloseWhileControlConnReconnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := newControlTestServer(t, ctx)
+	defer srv.Stop()
+
+	dialer := &blockingHostDialer{
+		HostDialer: &defaultHostDialer{dialer: &net.Dialer{Timeout: time.Second}},
+		blocked:    make(chan struct{}, 1),
+	}
+	cluster := NewCluster(srv.Address)
+	cluster.ProtoVersion = protoVersion4
+	cluster.Metadata.CacheMode = Disabled
+	cluster.HostDialer = dialer
+	db, err := cluster.CreateSession()
+	require.NoError(t, err)
+
+	dialer.block.Store(true)
+	// the next heartbeat fails and reconnects
+	atomic.StoreInt32(&db.control.reconnecting, 1)
+	db.control.getConn().conn.Close()
+	atomic.StoreInt32(&db.control.reconnecting, 0)
+	select {
+	case <-dialer.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("control connection didn't reconnect")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		db.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Error("Close waits for the reconnect")
+	}
+}
+
+func TestControlConnClosedBeforeUse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := newControlTestServer(t, ctx)
+	defer srv.Stop()
+
+	cluster := NewCluster(srv.Address)
+	cluster.ProtoVersion = protoVersion4
+	cluster.Metadata.CacheMode = Disabled
+	db, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer db.Close()
+
+	control := createControlConn(db)
+	control.close()
+
+	heartBeat := make(chan struct{})
+	go func() {
+		control.heartBeat()
+		close(heartBeat)
+	}()
+	select {
+	case <-heartBeat:
+	case <-time.After(5 * time.Second):
+		t.Error("heartbeat runs after close")
+	}
+
+	// a reconnect that was going on when the control connection was closed
+	host := db.ring.allHosts()[0]
+	conn, err := db.connect(ctx, host, control)
+	require.NoError(t, err)
+	require.ErrorIs(t, control.setupConn(conn, false), ErrSessionClosed)
+}

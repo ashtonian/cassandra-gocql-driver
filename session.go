@@ -569,6 +569,11 @@ func (s *Session) Close() {
 	s.isClosing = true
 	s.sessionStateMu.Unlock()
 
+	// the refreshes and reconnects that are waited for below stop at once
+	if s.cancel != nil {
+		s.cancel()
+	}
+
 	if s.pool != nil {
 		s.pool.Close()
 	}
@@ -587,10 +592,6 @@ func (s *Session) Close() {
 
 	if s.ringRefresher != nil {
 		s.ringRefresher.stop()
-	}
-
-	if s.cancel != nil {
-		s.cancel()
 	}
 
 	s.sessionStateMu.Lock()
