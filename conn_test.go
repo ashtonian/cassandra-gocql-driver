@@ -1142,6 +1142,48 @@ func NewSSLTestServer(t testing.TB, protocol uint8, ctx context.Context) *TestSe
 	return srv
 }
 
+func TestFrameHeaderObserverTimes(t *testing.T) {
+	const delay = 60 * time.Millisecond
+	for _, proto := range []byte{protoVersion4, protoVersion5} {
+		t.Run(fmt.Sprintf("v%d", proto), func(t *testing.T) {
+			srv := newTestServerOpts{
+				addr:     "127.0.0.1:0",
+				protocol: proto,
+				customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+					switch req.header.op {
+					case opStartup:
+						resp.writeHeader(0, opReady, req.header.stream)
+					case opOptions:
+						resp.writeHeader(0, opSupported, req.header.stream)
+						resp.writeShort(0)
+					default:
+						time.Sleep(delay)
+						resp.writeHeader(0, opResult, req.header.stream)
+						resp.writeInt(resultKindVoid)
+					}
+					return nil
+				},
+			}.newServer(t, context.Background())
+			defer srv.Stop()
+
+			observer := &recordingFrameHeaderObserver{t: t}
+			cluster := testCluster(protoVersion(proto), srv.Address)
+			cluster.NumConns = 1
+			cluster.FrameHeaderObserver = observer
+			db, err := cluster.CreateSession()
+			require.NoError(t, err)
+			defer db.Close()
+			require.NoError(t, db.Query("void").Exec())
+
+			frames := observer.getFrames()
+			result := frames[len(frames)-1]
+			require.Equal(t, opResult, result.Opcode)
+			// The driver may only have started to read after the server got the request.
+			require.Greater(t, result.End.Sub(result.Start), delay/2)
+		})
+	}
+}
+
 type TestServer struct {
 	Address          string
 	TimeoutOnStartup int32
