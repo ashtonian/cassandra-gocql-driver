@@ -1147,3 +1147,70 @@ func TestParseErrorFrameAllGenericCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFrameInvalidBody(t *testing.T) {
+	tests := []struct {
+		name    string
+		op      frameOp
+		flags   byte
+		body    func(f *framer)
+		wantErr string
+	}{
+		{"short trace id", opResult, flagTracing, func(f *framer) {
+			f.writeInt(resultKindVoid)
+		}, "trace uuid"},
+		{"unknown event", opEvent, 0, func(f *framer) {
+			f.writeString("OTHER_CHANGE")
+		}, "unknown event type"},
+		{"short event address", opEvent, 0, func(f *framer) {
+			f.writeString("STATUS_CHANGE")
+			f.writeString("UP")
+			f.writeByte(16)
+			f.writeInt(0)
+		}, "read inet require 16 got: 4"},
+		{"negative partition key count", opResult, 0, func(f *framer) {
+			f.writeInt(resultKindPrepared)
+			f.writeShortBytes([]byte("id"))
+			f.writeShortBytes([]byte("metadata id"))
+			f.writeInt(int32(flagNoMetaData))
+			f.writeInt(1)
+			f.writeInt(-1)
+		}, "invalid partition key column count: -1"},
+		{"partition key count beyond the frame", opResult, 0, func(f *framer) {
+			f.writeInt(resultKindPrepared)
+			f.writeShortBytes([]byte("id"))
+			f.writeShortBytes([]byte("metadata id"))
+			f.writeInt(int32(flagNoMetaData))
+			f.writeInt(1)
+			f.writeInt(1 << 20)
+		}, "invalid partition key column count: 1048576"},
+		{"partition key column out of range", opResult, 0, func(f *framer) {
+			f.writeInt(resultKindPrepared)
+			f.writeShortBytes([]byte("id"))
+			f.writeShortBytes([]byte("metadata id"))
+			f.writeInt(int32(flagNoMetaData))
+			f.writeInt(1)
+			f.writeInt(1)
+			f.writeShort(1)
+		}, "invalid partition key column index 1 with 1 columns"},
+		{"failure count beyond the frame", opError, 0, func(f *framer) {
+			f.writeInt(ErrCodeReadFailure)
+			f.writeString("read failure")
+			f.writeConsistency(Quorum)
+			f.writeInt(1)
+			f.writeInt(2)
+			f.writeInt(1 << 20)
+		}, "invalid number of failures in error frame: 1048576"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFramer(nil, protoVersion5, GlobalTypes)
+			tt.body(f)
+			f.header = &frameHeader{version: protoVersion5 | protoDirectionMask, op: tt.op, flags: tt.flags}
+			require.NotPanics(t, func() {
+				_, err := f.parseFrame()
+				require.ErrorContains(t, err, tt.wantErr)
+			})
+		})
+	}
+}
