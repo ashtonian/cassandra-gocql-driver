@@ -1027,6 +1027,7 @@ type hostMetricsManager interface {
 
 type hostMetricsManagerImpl struct {
 	l sync.RWMutex
+	// m has the metrics by host ID
 	m map[string]*hostMetrics
 }
 
@@ -1042,11 +1043,12 @@ func preFilledHostMetricsMetricsManager(m map[string]*hostMetrics) *hostMetricsM
 // hostMetricsLocked gets or creates host metrics for given host.
 // It must be called only while holding qm.l lock.
 func (qm *hostMetricsManagerImpl) hostMetricsLocked(host *HostInfo) *hostMetrics {
-	metrics, exists := qm.m[host.ConnectAddress().String()]
+	hostID := host.HostID()
+	metrics, exists := qm.m[hostID]
 	if !exists {
 		// if the host is not in the map, it means it's been accessed for the first time
 		metrics = &hostMetrics{}
-		qm.m[host.ConnectAddress().String()] = metrics
+		qm.m[hostID] = metrics
 	}
 
 	return metrics
