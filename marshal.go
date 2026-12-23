@@ -2499,29 +2499,28 @@ func (t TupleTypeInfo) Zero() interface{} {
 
 // Marshal marshals the value into a byte slice.
 func (tuple TupleTypeInfo) Marshal(value interface{}) ([]byte, error) {
+	if value == nil {
+		return nil, nil
+	}
+
 	switch v := value.(type) {
 	case unsetColumn:
 		return nil, unmarshalErrorf("Invalid request: UnsetValue is unsupported for tuples")
 	case []interface{}:
+		if v == nil {
+			return nil, nil
+		}
 		if len(v) != len(tuple.Elems) {
 			return nil, unmarshalErrorf("cannont marshal tuple: wrong number of elements")
 		}
 
 		var buf []byte
 		for i := range v {
-			if v[i] == nil {
-				buf = appendInt(buf, int32(-1))
-				continue
-			}
-
-			data, err := Marshal(tuple.Elems[i], v[i])
+			var err error
+			buf, err = appendTupleElem(buf, tuple.Elems[i], v[i])
 			if err != nil {
 				return nil, err
 			}
-
-			n := len(data)
-			buf = appendInt(buf, int32(n))
-			buf = append(buf, data...)
 		}
 
 		return buf, nil
@@ -2540,24 +2539,22 @@ func (tuple TupleTypeInfo) Marshal(value interface{}) ([]byte, error) {
 		var buf []byte
 		for i := range tuple.Elems {
 			field := rv.Field(i)
-
-			if field.Kind() == reflect.Ptr && field.IsNil() {
-				buf = appendInt(buf, int32(-1))
-				continue
+			if !field.CanInterface() {
+				return nil, marshalErrorf("can not marshal tuple into struct %v: field %s is not exported", typ, typ.Field(i).Name)
 			}
 
-			data, err := Marshal(tuple.Elems[i], field.Interface())
+			var err error
+			buf, err = appendTupleElem(buf, tuple.Elems[i], field.Interface())
 			if err != nil {
 				return nil, err
 			}
-
-			n := len(data)
-			buf = appendInt(buf, int32(n))
-			buf = append(buf, data...)
 		}
 
 		return buf, nil
 	case reflect.Slice, reflect.Array:
+		if k == reflect.Slice && rv.IsNil() {
+			return nil, nil
+		}
 		size := rv.Len()
 		if size != len(tuple.Elems) {
 			return nil, marshalErrorf("can not marshal tuple into %v of length %d need %d elements", k, size, len(tuple.Elems))
@@ -2565,27 +2562,33 @@ func (tuple TupleTypeInfo) Marshal(value interface{}) ([]byte, error) {
 
 		var buf []byte
 		for i := range tuple.Elems {
-			item := rv.Index(i)
-
-			if item.Kind() == reflect.Ptr && item.IsNil() {
-				buf = appendInt(buf, int32(-1))
-				continue
-			}
-
-			data, err := Marshal(tuple.Elems[i], item.Interface())
+			var err error
+			buf, err = appendTupleElem(buf, tuple.Elems[i], rv.Index(i).Interface())
 			if err != nil {
 				return nil, err
 			}
-
-			n := len(data)
-			buf = appendInt(buf, int32(n))
-			buf = append(buf, data...)
 		}
 
 		return buf, nil
 	}
 
 	return nil, marshalErrorf("cannot marshal %T into tuple. Accepted types: struct, []interface{}, array, slice, UnsetValue.", value)
+}
+
+// appendTupleElem appends an element of a tuple to buf. An element is null if
+// the value is nil or marshals to nil, as it is for a column.
+func appendTupleElem(buf []byte, info TypeInfo, value interface{}) ([]byte, error) {
+	if value == nil {
+		return appendBytes(buf, nil), nil
+	}
+	if _, ok := value.(unsetColumn); ok {
+		return nil, marshalErrorf("Invalid request: UnsetValue is unsupported for elements of tuples")
+	}
+	data, err := Marshal(info, value)
+	if err != nil {
+		return nil, err
+	}
+	return appendBytes(buf, data), nil
 }
 
 func readBytes(p []byte) ([]byte, []byte) {
@@ -2648,7 +2651,6 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 
 	switch k {
 	case reflect.Struct:
-		// TODO: should we ignore private fields?
 		if v := t.NumField(); v != len(tuple.Elems) {
 			return unmarshalErrorf("can not unmarshal tuple into struct %v, not enough fields have %d need %d", t, v, len(tuple.Elems))
 		}
@@ -2657,6 +2659,10 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 			var p []byte
 			if len(data) >= 4 {
 				p, data = readBytes(data)
+			}
+
+			if !rv.Field(i).CanInterface() {
+				return unmarshalErrorf("can not unmarshal tuple into struct %v: field %s is not exported", t, t.Field(i).Name)
 			}
 
 			// handle null data
