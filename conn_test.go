@@ -41,6 +41,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
+	"github.com/apache/cassandra-gocql-driver/v2/lz4"
 )
 
 const (
@@ -1636,5 +1638,110 @@ func TestObserveQueryByteMetrics(t *testing.T) {
 			require.Positive(t, observed.BytesTx)
 			require.Equal(t, int64(4), observed.BytesRx) // resultKindVoid
 		})
+	}
+}
+
+func TestConnRecvSegment(t *testing.T) {
+	// response returns a RESULT frame for stream 1 whose header states length.
+	response := func(body []byte, length int) []byte {
+		f := newFramer(nil, protoVersion5, GlobalTypes)
+		f.writeHeader(0, opResult, 1)
+		f.buf[0] |= protoDirectionMask
+		f.buf = append(f.buf, body...)
+		f.setLength(length)
+		return f.buf
+	}
+	type segment struct {
+		payload       []byte
+		selfContained bool
+	}
+	large := bytes.Repeat([]byte("0123456789abcdef"), 20000)
+	largeFrame := response(large, len(large))
+	small := response([]byte("body"), 4)
+
+	tests := []struct {
+		name     string
+		segments []segment
+		wantBody []byte
+		wantErr  string
+	}{
+		{"split body", []segment{
+			{largeFrame[:maxSegmentPayloadSize], false},
+			{largeFrame[maxSegmentPayloadSize : 2*maxSegmentPayloadSize], false},
+			{largeFrame[2*maxSegmentPayloadSize:], false},
+		}, large, ""},
+		{"split header", []segment{{small[:1], false}, {small[1:6], false}, {small[6:], false}}, []byte("body"), ""},
+		{"negative length", []segment{{response([]byte("body"), -100), false}}, nil, "4 bytes are left"},
+		{"empty segment", []segment{{small[:11], false}, {nil, false}}, nil, "empty segment"},
+		{"self-contained segment in a split frame", []segment{{small[:11], false}, {small[11:], true}}, nil, "self-contained"},
+		{"more data than the length", []segment{{small[:11], false}, {[]byte("dy, and more"), false}}, nil, "10 bytes are left"},
+		{"length beyond the self-contained segment", []segment{{response([]byte("body"), maxFrameSize), true}}, nil, "4 bytes left"},
+		{"negative length in a self-contained segment", []segment{{response([]byte("body"), -4), true}}, nil, "frame of length -4"},
+	}
+	for _, compressor := range []Compressor{nil, lz4.LZ4Compressor{}} {
+		for _, tt := range tests {
+			name := tt.name + ", uncompressed"
+			if compressor != nil {
+				name = tt.name + ", " + compressor.Name()
+			}
+			t.Run(name, func(t *testing.T) {
+				server, client, err := tcpConnPair()
+				require.NoError(t, err)
+				defer server.Close()
+				defer client.Close()
+
+				call := &callReq{timeout: make(chan struct{}), streamID: 1, resp: make(chan callResp, 1)}
+				c := &Conn{
+					r:          &connReader{conn: client, r: bufio.NewReader(client)},
+					calls:      map[int]*callReq{1: call},
+					version:    protoVersion5,
+					streams:    streams.New(protoVersion5),
+					compressor: compressor,
+					session:    &Session{types: GlobalTypes},
+					logger:     nopLogger{},
+				}
+
+				var stream []byte
+				for _, seg := range tt.segments {
+					var raw []byte
+					if compressor != nil {
+						raw, err = newCompressedSegment(seg.payload, seg.selfContained, compressor)
+					} else {
+						raw, err = newUncompressedSegment(seg.payload, seg.selfContained)
+					}
+					require.NoError(t, err)
+					stream = append(stream, raw...)
+				}
+				go func() { _, _ = server.Write(stream) }()
+
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				recvErr := make(chan error, 1)
+				go func() {
+					defer func() {
+						if r := recover(); r != nil {
+							recvErr <- fmt.Errorf("panic: %v", r)
+						}
+					}()
+					recvErr <- c.recvSegment(context.Background())
+				}()
+				select {
+				case err = <-recvErr:
+				case <-time.After(2 * time.Second):
+					t.Fatal("still waits for a segment")
+				}
+				runtime.ReadMemStats(&after)
+				require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "allocates more than the server sent")
+
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				resp := <-call.resp
+				require.NoError(t, resp.err)
+				require.Equal(t, tt.wantBody, resp.framer.buf)
+			})
+		}
 	}
 }
