@@ -48,7 +48,17 @@ var _ gocql.MetadataRequiredPolicy = (*hostPoolHostPolicy)(nil)
 type hostPoolHostPolicy struct {
 	hp      hostpool.HostPool
 	mu      sync.RWMutex
-	hostMap map[string]*gocql.HostInfo
+	hostMap map[string]*gocql.HostInfo // by hostKey
+}
+
+// hostKey returns the name of the host in the host pool. Hosts can share an
+// address, so it is the host ID if there is one.
+func hostKey(host *gocql.HostInfo) string {
+	id := host.HostID()
+	if id != "" {
+		return id
+	}
+	return host.ConnectAddress().String()
 }
 
 func (r *hostPoolHostPolicy) Init(*gocql.Session)                       {}
@@ -61,9 +71,9 @@ func (r *hostPoolHostPolicy) SetHosts(hosts []*gocql.HostInfo) {
 	hostMap := make(map[string]*gocql.HostInfo, len(hosts))
 
 	for i, host := range hosts {
-		ip := host.ConnectAddress().String()
-		peers[i] = ip
-		hostMap[ip] = host
+		key := hostKey(host)
+		peers[i] = key
+		hostMap[key] = host
 	}
 
 	r.mu.Lock()
@@ -73,40 +83,40 @@ func (r *hostPoolHostPolicy) SetHosts(hosts []*gocql.HostInfo) {
 }
 
 func (r *hostPoolHostPolicy) AddHost(host *gocql.HostInfo) {
-	ip := host.ConnectAddress().String()
+	key := hostKey(host)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// If the host addr is present and isn't nil return
-	if h, ok := r.hostMap[ip]; ok && h != nil {
+	// If the host is present and isn't nil return
+	if h, ok := r.hostMap[key]; ok && h != nil {
 		return
 	}
 	// otherwise, add the host to the map
-	r.hostMap[ip] = host
+	r.hostMap[key] = host
 	// and construct a new peer list to give to the HostPool
 	hosts := make([]string, 0, len(r.hostMap))
-	for addr := range r.hostMap {
-		hosts = append(hosts, addr)
+	for key := range r.hostMap {
+		hosts = append(hosts, key)
 	}
 
 	r.hp.SetHosts(hosts)
 }
 
 func (r *hostPoolHostPolicy) RemoveHost(host *gocql.HostInfo) {
-	ip := host.ConnectAddress().String()
+	key := hostKey(host)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, ok := r.hostMap[ip]; !ok {
+	if _, ok := r.hostMap[key]; !ok {
 		return
 	}
 
-	delete(r.hostMap, ip)
+	delete(r.hostMap, key)
 	hosts := make([]string, 0, len(r.hostMap))
-	for _, host := range r.hostMap {
-		hosts = append(hosts, host.ConnectAddress().String())
+	for key := range r.hostMap {
+		hosts = append(hosts, key)
 	}
 
 	r.hp.SetHosts(hosts)
@@ -160,12 +170,12 @@ func (host selectedHostPoolHost) Info() *gocql.HostInfo {
 }
 
 func (host selectedHostPoolHost) Mark(err error) {
-	ip := host.info.ConnectAddress().String()
+	key := hostKey(host.info)
 
 	host.policy.mu.RLock()
 	defer host.policy.mu.RUnlock()
 
-	if _, ok := host.policy.hostMap[ip]; !ok {
+	if _, ok := host.policy.hostMap[key]; !ok {
 		// host was removed between pick and mark
 		return
 	}

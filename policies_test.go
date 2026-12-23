@@ -37,6 +37,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -1098,4 +1100,66 @@ func TestHostPolicy_TokenAware_TopologyChangeUpdatesAllKeyspaces(t *testing.T) {
 			t.Error("other keyspace still has removed host in replica map - STALE after topology change!")
 		}
 	})
+}
+
+func pickedHostIDs(policy HostSelectionPolicy) []string {
+	var ids []string
+	next := policy.Pick(nil)
+	for host := next(); host != nil; host = next() {
+		ids = append(ids, host.Info().HostID())
+	}
+	return ids
+}
+
+func TestHostPolicyHostsSharingAddress(t *testing.T) {
+	policies := map[string]func() HostSelectionPolicy{
+		"round robin": RoundRobinHostPolicy,
+		"dc aware":    func() HostSelectionPolicy { return DCAwareRoundRobinPolicy("dc1") },
+		"rack aware":  func() HostSelectionPolicy { return RackAwareRoundRobinPolicy("dc1", "rack1") },
+	}
+	newHost := func(id string, port int) *HostInfo {
+		return &HostInfo{hostId: id, connectAddress: net.IPv4(192, 0, 2, 1), port: port, dataCenter: "dc1", rack: "rack1"}
+	}
+	for name, newPolicy := range policies {
+		t.Run(name, func(t *testing.T) {
+			policy := newPolicy()
+			policy.AddHost(newHost("a", 9042))
+			policy.AddHost(newHost("b", 9043))
+			require.ElementsMatch(t, []string{"a", "b"}, pickedHostIDs(policy))
+
+			policy.HostDown(newHost("a", 9042))
+			require.Equal(t, []string{"b"}, pickedHostIDs(policy))
+
+			// b is replaced by a node with the same address, a ring refresh adds the new one first
+			policy.AddHost(newHost("c", 9043))
+			policy.RemoveHost(newHost("b", 9043))
+			require.Equal(t, []string{"c"}, pickedHostIDs(policy))
+		})
+	}
+}
+
+func TestTokenAwarePolicyReplacedHost(t *testing.T) {
+	newHost := func(id string) *HostInfo {
+		return &HostInfo{hostId: id, connectAddress: net.IPv4(192, 0, 2, 1), port: 9042, tokens: []string{"0"}}
+	}
+	policy := TokenAwareHostPolicy(RoundRobinHostPolicy()).(*tokenAwareHostPolicy)
+	policy.SetPartitioner("org.apache.cassandra.dht.Murmur3Partitioner")
+	policy.AddHost(newHost("old"))
+
+	replacement := newHost("new")
+	policy.AddHost(replacement)
+	policy.RemoveHost(newHost("old"))
+	policy.HostUp(replacement)
+
+	owner, _ := policy.getMetadataReadOnly().tokenRing.GetHostForToken(murmur3Token(0))
+	require.Equal(t, replacement, owner)
+}
+
+func TestHostMetricsHostsSharingAddress(t *testing.T) {
+	a := &HostInfo{hostId: "a", connectAddress: net.IPv4(192, 0, 2, 1), port: 9042}
+	b := &HostInfo{hostId: "b", connectAddress: net.IPv4(192, 0, 2, 1), port: 9043}
+	metrics := newHostMetricsManager()
+	metrics.attempt(time.Second, a)
+	require.Equal(t, 1, metrics.attempt(time.Second, b).Attempts)
+	require.Equal(t, 2, metrics.attempt(time.Second, a).Attempts)
 }
