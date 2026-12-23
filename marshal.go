@@ -717,13 +717,6 @@ func bytesToInt64(data []byte) (ret int64) {
 	return ret
 }
 
-func bytesToUint64(data []byte) (ret uint64) {
-	for i := range data {
-		ret |= uint64(data[i]) << (8 * uint(len(data)-i-1))
-	}
-	return ret
-}
-
 // Unmarshal unmarshals the byte slice into the value.
 func (b bigIntLikeTypeInfo) Unmarshal(data []byte, value interface{}) error {
 	decodedData, err := decBigInt(data)
@@ -763,18 +756,17 @@ func (varintTypeInfo) Marshal(value interface{}) ([]byte, error) {
 	switch v := value.(type) {
 	case unsetColumn:
 		return nil, nil
-	case uint64:
-		if v > uint64(math.MaxInt64) {
-			retBytes = make([]byte, 9)
-			binary.BigEndian.PutUint64(retBytes[1:], v)
-		} else {
-			retBytes = make([]byte, 8)
-			binary.BigEndian.PutUint64(retBytes, v)
-		}
 	case big.Int:
 		retBytes = encBigInt2C(&v)
 	default:
-		retBytes, err = (bigIntLikeTypeInfo{}).Marshal(value)
+		rv := reflect.ValueOf(value)
+		switch rv.Kind() {
+		case reflect.Uint, reflect.Uint64:
+			retBytes = make([]byte, 9)
+			binary.BigEndian.PutUint64(retBytes[1:], rv.Uint())
+		default:
+			retBytes, err = (bigIntLikeTypeInfo{}).Marshal(value)
+		}
 	}
 
 	if err == nil {
@@ -812,11 +804,6 @@ func (varintTypeInfo) Unmarshal(data []byte, value interface{}) error {
 	switch v := value.(type) {
 	case *big.Int:
 		return unmarshalIntlike(TypeVarint, 0, data, value)
-	case *uint64:
-		if len(data) == 9 && data[0] == 0 {
-			*v = bytesToUint64(data[1:])
-			return nil
-		}
 	case *interface{}:
 		var bi big.Int
 		if err := unmarshalIntlike(TypeVarint, 0, data, &bi); err != nil {
@@ -824,6 +811,23 @@ func (varintTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		}
 		*v = &bi
 		return nil
+	}
+
+	// a varint has a sign, so unlike a bigint a negative one is never the two's
+	// complement form of an unsigned value
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Ptr {
+		elem := rv.Elem()
+		switch elem.Kind() {
+		case reflect.Uint, reflect.Uint64, reflect.Uint32, reflect.Uint16, reflect.Uint8:
+			var bi big.Int
+			decBigInt2C(data, &bi)
+			if !bi.IsUint64() || elem.OverflowUint(bi.Uint64()) {
+				return unmarshalErrorf("unmarshal int: varint value %s out of range for %T", &bi, value)
+			}
+			elem.SetUint(bi.Uint64())
+			return nil
+		}
 	}
 
 	if len(data) > 8 {
