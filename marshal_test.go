@@ -3392,3 +3392,28 @@ func TestUnmarshalVarintUnsignedOutOfRange(t *testing.T) {
 		}
 	}
 }
+
+func TestInetInvalidLength(t *testing.T) {
+	for _, ip := range []net.IP{{1}, {1, 2, 3}, {1, 2, 3, 4, 5}, make(net.IP, 17)} {
+		_, err := Marshal(inetType{}, ip)
+		require.Error(t, err, "marshal %d bytes", len(ip))
+		for _, dest := range []interface{}{new(net.IP), new(string), new(interface{})} {
+			require.Error(t, Unmarshal(inetType{}, ip, dest), "unmarshal %d bytes into %T", len(ip), dest)
+		}
+	}
+}
+
+func TestInetEmpty(t *testing.T) {
+	for _, ip := range []net.IP{nil, {}} {
+		data, err := Marshal(inetType{}, ip)
+		require.NoError(t, err)
+		require.Nil(t, data)
+	}
+	for _, data := range [][]byte{nil, {}} {
+		s, ip := "x", net.IP{1, 2, 3, 4}
+		require.NoError(t, Unmarshal(inetType{}, data, &s))
+		require.Equal(t, "", s)
+		require.NoError(t, Unmarshal(inetType{}, data, &ip))
+		require.Nil(t, ip)
+	}
+}

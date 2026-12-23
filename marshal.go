@@ -2380,9 +2380,15 @@ func (inetType) Marshal(value interface{}) ([]byte, error) {
 	case unsetColumn:
 		return nil, nil
 	case net.IP:
+		if len(val) == 0 {
+			return nil, nil
+		}
 		t := val.To4()
 		if t == nil {
-			return val.To16(), nil
+			t = val.To16()
+		}
+		if t == nil {
+			return nil, marshalErrorf("cannot marshal inet: invalid sized IP: got %d bytes not 4 or 16", len(val))
 		}
 		return t, nil
 	case string:
@@ -2404,49 +2410,38 @@ func (inetType) Marshal(value interface{}) ([]byte, error) {
 	return nil, marshalErrorf("cannot marshal %T into inet. Accepted types: net.IP, string.", value)
 }
 
+// decInet decodes an inet value into an address that doesn't share memory with
+// data. An empty value is a nil address.
+func decInet(data []byte) (net.IP, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if x := len(data); !(x == 4 || x == 16) {
+		return nil, fmt.Errorf("invalid sized IP: got %d bytes not 4 or 16", x)
+	}
+	ip := net.IP(copyBytes(data))
+	if v4 := ip.To4(); v4 != nil {
+		return v4, nil
+	}
+	return ip, nil
+}
+
 // Unmarshal unmarshals the byte slice into the value.
 func (inetType) Unmarshal(data []byte, value interface{}) error {
+	ip, err := decInet(data)
+	if err != nil {
+		return unmarshalErrorf("cannot unmarshal inet into %T: %s", value, err)
+	}
 	switch v := value.(type) {
 	case *net.IP:
-		if len(data) == 0 {
-			*v = nil
-			return nil
-		}
-		if x := len(data); !(x == 4 || x == 16) {
-			return unmarshalErrorf("cannot unmarshal inet into %T: invalid sized IP: got %d bytes not 4 or 16", value, x)
-		}
-		buf := copyBytes(data)
-		ip := net.IP(buf)
-		if v4 := ip.To4(); v4 != nil {
-			*v = v4
-			return nil
-		}
 		*v = ip
 		return nil
 	case *interface{}:
-		if len(data) == 0 {
-			*v = net.IP(nil)
-			return nil
-		}
-		if x := len(data); !(x == 4 || x == 16) {
-			return unmarshalErrorf("cannot unmarshal inet into %T: invalid sized IP: got %d bytes not 4 or 16", value, x)
-		}
-		buf := copyBytes(data)
-		ip := net.IP(buf)
-		if v4 := ip.To4(); v4 != nil {
-			*v = v4
-			return nil
-		}
 		*v = ip
 		return nil
 	case *string:
-		if len(data) == 0 {
+		if ip == nil {
 			*v = ""
-			return nil
-		}
-		ip := net.IP(data)
-		if v4 := ip.To4(); v4 != nil {
-			*v = v4.String()
 			return nil
 		}
 		*v = ip.String()
