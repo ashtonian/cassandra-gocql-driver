@@ -378,3 +378,36 @@ func TestStringsSlicesEqual(t *testing.T) {
 		})
 	}
 }
+
+func TestScannerTupleBeforeOtherColumns(t *testing.T) {
+	text := varcharLikeTypeInfo{typ: TypeVarchar}
+	pair := TupleTypeInfo{Elems: []TypeInfo{text, text}}
+
+	fr := newFramer(nil, protoVersion4, GlobalTypes)
+	fr.writeBytes([]byte("\x00\x00\x00\x01l\x00\x00\x00\x01r"))
+	fr.writeBytes([]byte("b"))
+	fr.writeBytes([]byte("c"))
+
+	iter := &Iter{
+		framer:  fr,
+		numRows: 1,
+		meta: resultMetadata{
+			columns: []ColumnInfo{
+				{Name: "a", TypeInfo: pair},
+				{Name: "b", TypeInfo: text},
+				{Name: "c", TypeInfo: text},
+			},
+			actualColCount: 4,
+		},
+	}
+
+	scanner := iter.Scanner()
+	require.True(t, scanner.Next())
+	var l, r, b, c string
+	require.NotPanics(t, func() {
+		require.NoError(t, scanner.Scan(&l, &r, &b, &c))
+	})
+	require.Equal(t, []string{"l", "r", "b", "c"}, []string{l, r, b, c})
+	require.False(t, scanner.Next())
+	require.NoError(t, scanner.Err())
+}
