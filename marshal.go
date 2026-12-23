@@ -1516,32 +1516,59 @@ func (dateTypeInfo) Zero() interface{} {
 	return time.Time{}
 }
 
-const millisecondsInADay int64 = 24 * 60 * 60 * 1000
+const (
+	secondsInADay      int64 = 24 * 60 * 60
+	millisecondsInADay int64 = secondsInADay * 1000
+)
+
+// encDate encodes the number of days since the Unix epoch as a CQL date.
+func encDate(days int64) ([]byte, error) {
+	if days < math.MinInt32 || days > math.MaxInt32 {
+		return nil, marshalErrorf("can not marshal date: %d days since the Unix epoch is out of range", days)
+	}
+	return encInt(int32(uint32(days + 1<<31))), nil
+}
+
+// decDate decodes a CQL date to the start of its day in UTC. An empty value
+// is the zero time.
+func decDate(data []byte) (time.Time, error) {
+	if len(data) == 0 {
+		return time.Time{}, nil
+	}
+	if len(data) != 4 {
+		return time.Time{}, unmarshalErrorf("can not unmarshal date: expected 4 bytes, got %d", len(data))
+	}
+	days := int64(binary.BigEndian.Uint32(data)) - 1<<31
+	return time.UnixMilli(days * millisecondsInADay).In(time.UTC), nil
+}
+
+// floorDiv divides a by b rounding down, where the / operator rounds towards
+// zero and would move a time before the Unix epoch to the next day.
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b < 0 {
+		q--
+	}
+	return q
+}
 
 // Marshal marshals the value into a byte slice.
 func (dateTypeInfo) Marshal(value interface{}) ([]byte, error) {
-	var timestamp int64
 	switch v := value.(type) {
 	case unsetColumn:
 		return nil, nil
 	case int64:
-		timestamp = v
-		x := timestamp/millisecondsInADay + int64(1<<31)
-		return encInt(int32(x)), nil
+		return encDate(floorDiv(v, millisecondsInADay))
 	case time.Time:
 		if v.IsZero() {
 			return []byte{}, nil
 		}
-		timestamp = int64(v.UTC().Unix()*1e3) + int64(v.UTC().Nanosecond()/1e6)
-		x := timestamp/millisecondsInADay + int64(1<<31)
-		return encInt(int32(x)), nil
+		return encDate(floorDiv(v.Unix(), secondsInADay))
 	case *time.Time:
 		if v.IsZero() {
 			return []byte{}, nil
 		}
-		timestamp = int64(v.UTC().Unix()*1e3) + int64(v.UTC().Nanosecond()/1e6)
-		x := timestamp/millisecondsInADay + int64(1<<31)
-		return encInt(int32(x)), nil
+		return encDate(floorDiv(v.Unix(), secondsInADay))
 	case string:
 		if v == "" {
 			return []byte{}, nil
@@ -1550,9 +1577,7 @@ func (dateTypeInfo) Marshal(value interface{}) ([]byte, error) {
 		if err != nil {
 			return nil, marshalErrorf("can not marshal %T into date, date layout must be '2006-01-02'", value)
 		}
-		timestamp = int64(t.UTC().Unix()*1e3) + int64(t.UTC().Nanosecond()/1e6)
-		x := timestamp/millisecondsInADay + int64(1<<31)
-		return encInt(int32(x)), nil
+		return encDate(floorDiv(t.Unix(), secondsInADay))
 	}
 
 	if value == nil {
@@ -1565,34 +1590,29 @@ func (dateTypeInfo) Marshal(value interface{}) ([]byte, error) {
 func (dateTypeInfo) Unmarshal(data []byte, value interface{}) error {
 	switch v := value.(type) {
 	case *time.Time:
-		if len(data) == 0 {
-			*v = time.Time{}
-			return nil
+		t, err := decDate(data)
+		if err != nil {
+			return err
 		}
-		var origin uint32 = 1 << 31
-		var current uint32 = binary.BigEndian.Uint32(data)
-		timestamp := (int64(current) - int64(origin)) * millisecondsInADay
-		*v = time.UnixMilli(timestamp).In(time.UTC)
+		*v = t
 		return nil
 	case *interface{}:
-		if len(data) == 0 {
-			*v = time.Time{}
-			return nil
+		t, err := decDate(data)
+		if err != nil {
+			return err
 		}
-		var origin uint32 = 1 << 31
-		var current uint32 = binary.BigEndian.Uint32(data)
-		timestamp := (int64(current) - int64(origin)) * millisecondsInADay
-		*v = time.UnixMilli(timestamp).In(time.UTC)
+		*v = t
 		return nil
 	case *string:
 		if len(data) == 0 {
 			*v = ""
 			return nil
 		}
-		var origin uint32 = 1 << 31
-		var current uint32 = binary.BigEndian.Uint32(data)
-		timestamp := (int64(current) - int64(origin)) * millisecondsInADay
-		*v = time.UnixMilli(timestamp).In(time.UTC).Format("2006-01-02")
+		t, err := decDate(data)
+		if err != nil {
+			return err
+		}
+		*v = t.Format("2006-01-02")
 		return nil
 	}
 	return unmarshalErrorf("can not unmarshal date into %T. Accepted types: *time.Time, *interface{}, *string.", value)
