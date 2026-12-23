@@ -32,11 +32,14 @@
 package gocql
 
 import (
+	"fmt"
 	"net"
 	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -350,6 +353,27 @@ func TestDowngradingConsistencyRetryPolicy(t *testing.T) {
 		if !c.allow && rt.Attempt(q) {
 			t.Fatalf("should not allow retry after %d attempts", c.attempts)
 		}
+	}
+}
+
+func TestDowngradingConsistencyRetryPolicySerial(t *testing.T) {
+	tests := []struct {
+		current, next, want Consistency
+		retry               bool
+	}{
+		{Serial, Quorum, Serial, false},
+		{LocalSerial, One, LocalSerial, false},
+		{Serial, LocalSerial, LocalSerial, true},
+		{Quorum, One, One, true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%v to %v", tt.current, tt.next), func(t *testing.T) {
+			q := newInternalQuery(&Query{initialConsistency: tt.current}, nil)
+			q.metrics = &queryMetrics{attemptsCompleted: 1}
+			policy := &DowngradingConsistencyRetryPolicy{ConsistencyLevelsToTry: []Consistency{tt.next}}
+			require.Equal(t, tt.retry, policy.Attempt(q))
+			require.Equal(t, tt.want, q.GetConsistency())
+		})
 	}
 }
 

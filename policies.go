@@ -230,7 +230,10 @@ func (e *ExponentialBackoffRetryPolicy) GetRetryType(err error) RetryType {
 //
 // On an unavailable exception: if at least one replica is alive, the
 // operation is retried with the next provided consistency level.
-
+//
+// A read with SERIAL or LOCAL_SERIAL is never retried with a level that isn't
+// serial, since it could then miss a lightweight transaction that is still in
+// progress.
 type DowngradingConsistencyRetryPolicy struct {
 	ConsistencyLevelsToTry []Consistency
 }
@@ -241,7 +244,11 @@ func (d *DowngradingConsistencyRetryPolicy) Attempt(q RetryableQuery) bool {
 	if currentAttempt > len(d.ConsistencyLevelsToTry) {
 		return false
 	} else if currentAttempt > 0 {
-		q.SetConsistency(d.ConsistencyLevelsToTry[currentAttempt-1])
+		next := d.ConsistencyLevelsToTry[currentAttempt-1]
+		if q.GetConsistency().isSerial() && !next.isSerial() {
+			return false
+		}
+		q.SetConsistency(next)
 	}
 	return true
 }
