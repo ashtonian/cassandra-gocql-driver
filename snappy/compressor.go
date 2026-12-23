@@ -40,10 +40,18 @@ import (
 // github.com/klauspost/compress/s2, which leave the stack of the goroutine
 // sending the request as it was; other builds encode with
 // github.com/golang/snappy. It decodes with s2, whose decoder also accepts the
-// S2 extensions of the snappy format.
+// S2 extensions of the snappy format, in blocks that expand by no more than a
+// snappy block can.
 type SnappyCompressor struct{}
 
 var errSourceTooLarge = errors.New("snappy: source is too large to encode")
+
+// The element of a snappy block that expands the most is a copy of
+// densestCopyLength bytes, which takes densestCopySize bytes.
+const (
+	densestCopyLength = 64
+	densestCopySize   = 3
+)
 
 func (s SnappyCompressor) Name() string {
 	return "snappy"
@@ -64,10 +72,17 @@ func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, e
 
 // AppendDecompressedWithLength decodes the snappy block in src, whose
 // uncompressed length is its own prefix, and appends the result to dst.
+//
+// A block that states a length which a snappy block of its size cannot decode
+// to is rejected. The length is read from the connection, and is checked
+// before it is allocated.
 func (s SnappyCompressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, error) {
 	n, err := s2.DecodedLen(src)
 	if err != nil {
 		return nil, err
+	}
+	if uint64(n)*densestCopySize > uint64(len(src))*densestCopyLength {
+		return nil, s2.ErrCorrupt
 	}
 	dst = slices.Grow(dst, n)
 	decoded, err := s2.Decode(dst[len(dst):], src)

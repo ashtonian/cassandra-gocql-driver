@@ -29,6 +29,7 @@ package snappy
 
 import (
 	"bytes"
+	"encoding/binary"
 	"runtime"
 	"runtime/metrics"
 	"testing"
@@ -171,4 +172,39 @@ func TestSnappyCompressor_AppendDecompressedWithLengthCorrupt(t *testing.T) {
 			assert.ErrorIs(t, err, s2.ErrCorrupt)
 		})
 	}
+}
+
+// TestSnappyCompressor_LengthBlockCannotHold decodes a block that states a
+// length which a snappy block of its size cannot decode to.
+func TestSnappyCompressor_LengthBlockCannotHold(t *testing.T) {
+	var c SnappyCompressor
+	block := binary.AppendUvarint(nil, 1<<30)
+	block = append(block, 1, 2, 3, 4, 5, 6, 7, 8)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := c.AppendDecompressedWithLength(nil, block)
+	runtime.ReadMemStats(&after)
+
+	require.ErrorIs(t, err, s2.ErrCorrupt)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "bytes allocated for the stated length")
+}
+
+// TestSnappyCompressor_DensestBlock decodes the block that expands by the most
+// a snappy block can: a literal byte, then copies of 64 bytes that take 3.
+func TestSnappyCompressor_DensestBlock(t *testing.T) {
+	const copies = 1024
+	original := bytes.Repeat([]byte{'a'}, 1+64*copies)
+
+	block := binary.AppendUvarint(nil, uint64(len(original)))
+	block = append(block, 0x00, 'a')
+	for i := 0; i < copies; i++ {
+		// A copy of 64 bytes from 1 byte back.
+		block = append(block, 0xfe, 0x01, 0x00)
+	}
+
+	var c SnappyCompressor
+	decoded, err := c.AppendDecompressedWithLength(nil, block)
+	require.NoError(t, err)
+	require.Equal(t, original, decoded)
 }
