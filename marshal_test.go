@@ -3139,3 +3139,78 @@ func TestVectorUnmarshalMalformed(t *testing.T) {
 		})
 	}
 }
+
+type nilMarshaler struct{}
+
+func (nilMarshaler) MarshalCQL(TypeInfo) ([]byte, error) { return nil, nil }
+
+func TestMarshalTupleNull(t *testing.T) {
+	text := varcharLikeTypeInfo{typ: TypeVarchar}
+	info := TupleTypeInfo{Elems: []TypeInfo{text}}
+	nested := TupleTypeInfo{Elems: []TypeInfo{info}}
+
+	null := []byte("\xff\xff\xff\xff")
+	empty := []byte("\x00\x00\x00\x00")
+
+	tests := []struct {
+		name  string
+		info  TypeInfo
+		value interface{}
+		want  []byte
+	}{
+		{"nil", info, nil, nil},
+		{"nil []interface{}", info, []interface{}(nil), nil},
+		{"nil slice", info, []string(nil), nil},
+		{"nil element", info, []interface{}{nil}, null},
+		{"nil pointer element", info, []interface{}{(*string)(nil)}, null},
+		{"nil pointer in an array", info, [1]*string{}, null},
+		{"nil pointer in a struct", info, struct{ V *string }{}, null},
+		{"nil interface in an array", info, [1]interface{}{}, null},
+		{"nil interface in a struct", info, struct{ V interface{} }{}, null},
+		{"marshaler that returns nil", info, []interface{}{nilMarshaler{}}, null},
+		{"marshaler that returns nil in a struct", info, struct{ V nilMarshaler }{}, null},
+		{"nil interface for a nested tuple", nested, struct{ V interface{} }{}, null},
+		{"empty string", info, []interface{}{""}, empty},
+		{"empty string in a struct", info, struct{ V string }{}, empty},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				data, err := Marshal(tt.info, tt.value)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, data)
+			})
+		})
+	}
+}
+
+func TestMarshalTupleInvalidElement(t *testing.T) {
+	info := TupleTypeInfo{Elems: []TypeInfo{intTypeInfo{}, intTypeInfo{}}}
+
+	tests := []struct {
+		name  string
+		value interface{}
+	}{
+		{"unset value", []interface{}{UnsetValue, 7}},
+		{"unset value in an array", [2]interface{}{7, UnsetValue}},
+		{"unset value in a struct", struct{ A, B interface{} }{7, UnsetValue}},
+		{"unexported field", struct{ A, b int }{1, 2}},
+		{"empty slice", []interface{}{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				_, err := Marshal(info, tt.value)
+				require.Error(t, err)
+			})
+		})
+	}
+}
+
+func TestUnmarshalTupleUnexportedField(t *testing.T) {
+	info := TupleTypeInfo{Elems: []TypeInfo{intTypeInfo{}, intTypeInfo{}}}
+	data := []byte("\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x02")
+	require.NotPanics(t, func() {
+		require.Error(t, Unmarshal(info, data, &struct{ A, b int }{}))
+	})
+}
