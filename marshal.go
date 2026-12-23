@@ -3031,6 +3031,10 @@ func (udt UDTTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		if !f.IsValid() || !f.CanAddr() {
 			return unmarshalErrorf("cannot unmarshal UDT into %T: field %v is not valid", value, e.Name)
 		}
+		if !f.CanInterface() {
+			// skip unexported fields, which Marshal writes as null
+			continue
+		}
 
 		fk := f.Addr().Interface()
 		if err := Unmarshal(e.Type, p, fk); err != nil {
