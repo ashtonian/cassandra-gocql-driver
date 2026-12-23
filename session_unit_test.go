@@ -29,7 +29,12 @@ package gocql
 
 import (
 	"context"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestAsyncSessionInit(t *testing.T) {
@@ -56,5 +61,39 @@ func TestAsyncSessionInit(t *testing.T) {
 	// make sure the session works
 	if err := db.Query("void").Exec(); err != nil {
 		t.Fatalf("unexpected error from void")
+	}
+}
+
+func TestNewSessionErrorStopsGoroutines(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(cfg *ClusterConfig)
+	}{
+		{"missing CA file", func(cfg *ClusterConfig) {
+			cfg.SslOpts = &SslOptions{CaPath: filepath.Join(t.TempDir(), "missing.pem")}
+		}},
+		{"listener without metadata", func(cfg *ClusterConfig) {
+			cfg.Metadata.CacheMode = Disabled
+			cfg.Metadata.SchemaListener.KeyspaceChangeListener = struct{ KeyspaceChangeListener }{}
+		}},
+		{"table listener with keyspace metadata", func(cfg *ClusterConfig) {
+			cfg.Metadata.CacheMode = KeyspaceOnly
+			cfg.Metadata.SchemaListener.TableChangeListener = struct{ TableChangeListener }{}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const sessions = 20
+			before := runtime.NumGoroutine()
+			for i := 0; i < sessions; i++ {
+				cfg := NewCluster("127.0.0.1")
+				tt.configure(cfg)
+				_, err := NewSession(*cfg)
+				require.Error(t, err)
+			}
+			require.Eventually(t, func() bool {
+				return runtime.NumGoroutine() < before+sessions
+			}, 5*time.Second, 10*time.Millisecond, "goroutines are left behind")
+		})
 	}
 }
