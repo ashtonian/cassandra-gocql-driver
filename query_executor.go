@@ -235,15 +235,23 @@ func (q *queryExecutor) attemptQuery(ctx context.Context, iRequest internalReque
 	iq := RequestAttempt{
 		Host: conn.host,
 	}
+	var requestKeyspace string
 	if iQuery, ok := iRequest.(*internalQuery); ok {
 		iq.Type = StatementQuery
 		iq.Query = iQuery.originalQuery
 		interceptor = iQuery.qryOpts.interceptor
+		requestKeyspace = iQuery.qryOpts.keyspace
 	}
 	if iBatch, ok := iRequest.(*internalBatch); ok {
 		iq.Type = StatementBatch
 		iq.Batch = iBatch.originalBatch
 		interceptor = iBatch.batchOpts.interceptor
+		requestKeyspace = iBatch.batchOpts.keyspace
+	}
+	keyspace := q.pool.keyspace
+	// before protocol 5 a request runs in the keyspace of the connection
+	if requestKeyspace != "" && conn.version >= protoVersion5 {
+		keyspace = requestKeyspace
 	}
 	attempt := iRequest.getNextAttempt()
 	var bm *byteMetrics
@@ -261,7 +269,7 @@ func (q *queryExecutor) attemptQuery(ctx context.Context, iRequest internalReque
 			// to abort the attempt, rather than getting into an infinite retry loop with zero perceived attempts.
 			// Nothing was sent, so the attempt has zero latency.
 			now := time.Now()
-			iRequest.recordAttempt(attempt, q.pool.keyspace, now, now, iter, conn.host, bm)
+			iRequest.recordAttempt(attempt, keyspace, now, now, iter, conn.host, bm)
 			return iter
 		}
 		if res.Ctx != nil {
@@ -276,7 +284,7 @@ func (q *queryExecutor) attemptQuery(ctx context.Context, iRequest internalReque
 	if interceptor != nil {
 		interceptor.InterceptPostAttempt(res, iter.err)
 	}
-	iRequest.recordAttempt(attempt, q.pool.keyspace, end, start, iter, conn.host, bm)
+	iRequest.recordAttempt(attempt, keyspace, end, start, iter, conn.host, bm)
 
 	return iter
 }
