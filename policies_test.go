@@ -37,6 +37,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -1098,4 +1100,27 @@ func TestHostPolicy_TokenAware_TopologyChangeUpdatesAllKeyspaces(t *testing.T) {
 			t.Error("other keyspace still has removed host in replica map - STALE after topology change!")
 		}
 	})
+}
+
+func TestTokenAwarePolicyWithoutTokens(t *testing.T) {
+	host := &HostInfo{hostId: "0", connectAddress: net.IPv4(192, 0, 2, 1), dataCenter: "dc1", rack: "rack1"}
+	fallbacks := map[string]func() HostSelectionPolicy{
+		"round robin": RoundRobinHostPolicy,
+		"dc aware":    func() HostSelectionPolicy { return DCAwareRoundRobinPolicy("dc1") },
+		"rack aware":  func() HostSelectionPolicy { return RackAwareRoundRobinPolicy("dc1", "rack1") },
+	}
+	for name, fallback := range fallbacks {
+		t.Run(name, func(t *testing.T) {
+			policy := TokenAwareHostPolicy(fallback())
+			policy.AddHost(host)
+			policy.SetPartitioner("org.apache.cassandra.dht.Murmur3Partitioner")
+
+			query := newInternalQuery(&Query{routingKey: []byte("key")}, nil)
+			require.NotPanics(t, func() {
+				next := policy.Pick(query)
+				require.Equal(t, host, next().Info())
+				require.Nil(t, next())
+			})
+		})
+	}
 }

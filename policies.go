@@ -737,6 +737,10 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	var replicas []*HostInfo
 	if ht == nil {
 		host, _ := meta.tokenRing.GetHostForToken(token)
+		if host == nil {
+			// no known host has tokens
+			return t.fallback.Pick(qry)
+		}
 		replicas = []*HostInfo{host}
 	} else {
 		replicas = ht.hosts
