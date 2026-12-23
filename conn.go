@@ -1563,11 +1563,76 @@ func (c *Conn) prepareStatementWithMetrics(ctx context.Context, stmt string, tra
 	}
 }
 
+// orderNamedValues returns the values in the order of the bind markers. If all
+// of them are NamedValues they are matched to the markers by name. Otherwise
+// they are positional, and a NamedValue must be at a marker of its name.
+func orderNamedValues(markers []ColumnInfo, values []interface{}) ([]interface{}, error) {
+	named := 0
+	for _, value := range values {
+		if _, ok := value.(*namedValue); ok {
+			named++
+		}
+	}
+	if named == 0 {
+		return values, nil
+	}
+
+	if named < len(values) {
+		positional := make([]interface{}, len(values))
+		for i, value := range values {
+			positional[i] = value
+			v, ok := value.(*namedValue)
+			if !ok {
+				continue
+			}
+			if i >= len(markers) || markers[i].Name != v.name {
+				return nil, fmt.Errorf("gocql: value named %q is at position %d among values without a name, where the statement has no marker of that name", v.name, i)
+			}
+			positional[i] = v.value
+		}
+		return positional, nil
+	}
+
+	byName := make(map[string]interface{}, len(values))
+	for _, value := range values {
+		v := value.(*namedValue)
+		// the server uses the first of the values that have the same name
+		if _, ok := byName[v.name]; !ok {
+			byName[v.name] = v
+		}
+	}
+	// several markers can have the same name
+	ordered := make([]interface{}, len(markers))
+	used := make(map[string]struct{}, len(values))
+	for i, marker := range markers {
+		v, ok := byName[marker.Name]
+		if !ok {
+			return nil, fmt.Errorf("gocql: no value for the bind marker named %q", marker.Name)
+		}
+		ordered[i] = v
+		used[marker.Name] = struct{}{}
+	}
+	for name := range byName {
+		if _, ok := used[name]; !ok {
+			return nil, fmt.Errorf("gocql: the statement has no bind marker named %q", name)
+		}
+	}
+	return ordered, nil
+}
+
+// unnamedValue returns the value of a NamedValue, or else value itself.
+func unnamedValue(value interface{}) interface{} {
+	if named, ok := value.(*namedValue); ok {
+		return named.value
+	}
+	return value
+}
+
 func marshalQueryValue(typ TypeInfo, value interface{}, dst *queryValues) error {
 	if named, ok := value.(*namedValue); ok {
 		dst.name = named.name
-		value = named.value
 	}
+	value = unnamedValue(value)
 
 	if _, ok := value.(unsetColumn); !ok {
 		val, err := Marshal(typ, value)
@@ -1644,6 +1709,12 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 				iter.err = err
 				return iter
 			}
+		}
+
+		values, err = orderNamedValues(info.request.columns, values)
+		if err != nil {
+			iter.err = err
+			return iter
 		}
 
 		if len(values) != info.request.actualColCount {
@@ -1917,6 +1988,13 @@ func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm
 				})
 				if err != nil {
 					iter.err = err
+					return iter
+				}
+			}
+
+			for _, value := range values {
+				if _, ok := value.(*namedValue); ok {
+					iter.err = errNamedValuesInBatch
 					return iter
 				}
 			}

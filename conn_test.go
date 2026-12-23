@@ -1638,3 +1638,111 @@ func TestObserveQueryByteMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestBindNamedValues(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var executed []byte
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup:
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case opPrepare:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindPrepared)
+				resp.writeShortBytes([]byte("id"))
+				resp.writeInt(int32(flagGlobalTableSpec))
+				resp.writeInt(3) // columns
+				resp.writeInt(0) // partition key columns
+				resp.writeString("ks")
+				resp.writeString("tbl")
+				resp.writeString("id")
+				resp.writeShort(uint16(TypeInt))
+				resp.writeString("name")
+				resp.writeShort(uint16(TypeVarchar))
+				resp.writeString("id")
+				resp.writeShort(uint16(TypeInt))
+				resp.writeInt(int32(flagNoMetaData))
+				resp.writeInt(0)
+			case opExecute, opBatch:
+				mu.Lock()
+				executed = append([]byte(nil), req.buf...)
+				mu.Unlock()
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, ctx)
+	defer srv.Stop()
+
+	db, err := newTestSession(protoVersion4, srv.Address)
+	require.NoError(t, err)
+	defer db.Close()
+
+	const (
+		id, name = "\x00\x02id", "\x00\x04name"
+		one, x   = "\x00\x00\x00\x04\x00\x00\x00\x01", "\x00\x00\x00\x01x"
+
+		byName     = "\x00\x03" + id + one + name + x + id + one
+		positional = "\x00\x03" + one + x + one
+	)
+	tests := []struct {
+		name    string
+		values  []interface{}
+		want    string
+		wantErr string
+	}{
+		{"in order", []interface{}{NamedValue("id", 1), NamedValue("name", "x"), NamedValue("id", 1)}, byName, ""},
+		{"out of order", []interface{}{NamedValue("name", "x"), NamedValue("id", 1), NamedValue("id", 1)}, byName, ""},
+		{"one value for two markers", []interface{}{NamedValue("name", "x"), NamedValue("id", 1)}, byName, ""},
+		{"named after positional", []interface{}{1, NamedValue("name", "x"), 1}, positional, ""},
+		{"named before positional", []interface{}{NamedValue("id", 1), "x", 1}, positional, ""},
+		{"named at another marker", []interface{}{1, NamedValue("id", 1), 1}, "", `gocql: value named "id" is at position 1`},
+		{"missing name", []interface{}{NamedValue("id", 1)}, "", `gocql: no value for the bind marker named "name"`},
+		{"unknown name", []interface{}{NamedValue("name", "x"), NamedValue("id", 1), NamedValue("other", 1)}, "", `gocql: the statement has no bind marker named "other"`},
+	}
+	const stmt = "UPDATE tbl SET id = :id, name = :name WHERE id = :id"
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := db.Query(stmt, tt.values...).Exec()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Contains(t, string(executed), tt.want)
+		})
+	}
+
+	err = db.Batch(LoggedBatch).Query(stmt, NamedValue("name", "x"), NamedValue("id", 1), NamedValue("id", 1)).Exec()
+	require.ErrorContains(t, err, "named query values are not supported in batches")
+}
+
+func TestCreateRoutingKeyNamedValues(t *testing.T) {
+	columns := []ColumnInfo{
+		{Name: "v", TypeInfo: varcharLikeTypeInfo{typ: TypeVarchar}},
+		{Name: "a", TypeInfo: intTypeInfo{}},
+		{Name: "b", TypeInfo: intTypeInfo{}},
+	}
+	named := []interface{}{NamedValue("b", 2), NamedValue("a", 1), NamedValue("v", "x")}
+
+	for _, pk := range [][]int{{1}, {1, 2}} {
+		meta := &StatementMetadata{BindColumns: columns, PKBindColumnIndexes: pk}
+		want, err := createRoutingKey(meta, []interface{}{"x", 1, 2})
+		require.NoError(t, err)
+		got, err := createRoutingKey(meta, named)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+}
