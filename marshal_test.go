@@ -3317,3 +3317,34 @@ func TestUnmarshalDateInvalidLength(t *testing.T) {
 		}
 	}
 }
+
+func TestMarshalDurationNamedInt(t *testing.T) {
+	type nanos int64
+	for _, n := range []int64{0, 1, -1, 1000, math.MaxInt64, math.MinInt64} {
+		want, err := Marshal(durationTypeInfo{}, n)
+		require.NoError(t, err)
+		got, err := Marshal(durationTypeInfo{}, nanos(n))
+		require.NoError(t, err)
+		require.Equal(t, want, got, "%d", n)
+	}
+}
+
+func TestUnmarshalDurationIntoTimeDuration(t *testing.T) {
+	for _, want := range []time.Duration{0, 1, -time.Second, 36 * time.Hour, math.MaxInt64, math.MinInt64} {
+		data, err := Marshal(durationTypeInfo{}, want)
+		require.NoError(t, err)
+		got := time.Duration(5)
+		require.NoError(t, Unmarshal(durationTypeInfo{}, data, &got))
+		require.Equal(t, want, got)
+	}
+
+	got := time.Duration(5)
+	require.NoError(t, Unmarshal(durationTypeInfo{}, nil, &got))
+	require.Zero(t, got)
+
+	for _, d := range []Duration{{Months: 1}, {Days: 1}, {Months: -1, Nanoseconds: -1}} {
+		data, err := Marshal(durationTypeInfo{}, d)
+		require.NoError(t, err)
+		require.Error(t, Unmarshal(durationTypeInfo{}, data, &got), "%+v", d)
+	}
+}
