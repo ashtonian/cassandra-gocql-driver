@@ -228,11 +228,16 @@ func (vt varcharLikeTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		*v = string(data)
 		return nil
 	case *[]byte:
-		if data != nil {
-			*v = append((*v)[:0], data...)
-		} else {
+		if data == nil {
 			*v = nil
+			return nil
 		}
+		if *v == nil {
+			// appending nothing to a nil slice would leave it nil, which is
+			// what null is
+			*v = make([]byte, 0, len(data))
+		}
+		*v = append((*v)[:0], data...)
 		return nil
 	case *interface{}:
 		if data == nil {
