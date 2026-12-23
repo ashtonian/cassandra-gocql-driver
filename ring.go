@@ -56,8 +56,9 @@ func (r *ring) rrHost() *HostInfo {
 		return nil
 	}
 
-	pos := int(atomic.AddUint32(&r.pos, 1) - 1)
-	return r.hostList[pos%len(r.hostList)]
+	pos := atomic.AddUint32(&r.pos, 1) - 1
+	index := pos % uint32(len(r.hostList))
+	return r.hostList[index]
 }
 
 // hostByEventAddress returns the host that a status change event names by ip.
