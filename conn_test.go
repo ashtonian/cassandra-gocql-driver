@@ -557,6 +557,23 @@ func TestSpeculativeExecution(t *testing.T) {
 	}
 }
 
+func TestSpeculativeExecutionInvalidDelay(t *testing.T) {
+	srv := NewTestServer(t, defaultProto, context.Background())
+	defer srv.Stop()
+	db, err := newTestSession(defaultProto, srv.Address)
+	require.NoError(t, err)
+	defer db.Close()
+
+	for _, delay := range []time.Duration{0, -time.Second} {
+		sp := &SimpleSpeculativeExecution{NumAttempts: 1, TimeoutDelay: delay}
+		require.NotPanics(t, func() {
+			err := db.Query("void").SetSpeculativeExecutionPolicy(sp).Idempotent(true).Exec()
+			require.ErrorContains(t, err, "must be positive")
+		})
+		require.NoError(t, db.Query("void").SetSpeculativeExecutionPolicy(sp).Exec(), "not idempotent")
+	}
+}
+
 // This tests that the policy connection pool handles SSL correctly
 func TestPolicyConnPoolSSL(t *testing.T) {
 	srv := NewSSLTestServer(t, defaultProto, context.Background())
