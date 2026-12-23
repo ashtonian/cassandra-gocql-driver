@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -1635,6 +1636,69 @@ func TestObserveQueryByteMetrics(t *testing.T) {
 
 			require.Positive(t, observed.BytesTx)
 			require.Equal(t, int64(4), observed.BytesRx) // resultKindVoid
+		})
+	}
+}
+
+func TestV5Options(t *testing.T) {
+	tests := []struct {
+		name     string
+		proto    byte
+		keyspace string
+		now      int64
+		wantErr  string
+	}{
+		{"keyspace, v4", protoVersion4, "other_ks", 0, "requires protocol version 5"},
+		{"keyspace, v5", protoVersion5, "other_ks", 0, ""},
+		{"now in seconds, v4", protoVersion4, "", 1, "requires protocol version 5"},
+		{"now in seconds, v5", protoVersion5, "", 1, ""},
+		{"now in seconds out of range", protoVersion5, "", math.MaxInt32 + 1, "doesn't fit into 32 bits"},
+		{"negative now in seconds out of range", protoVersion5, "", math.MinInt32 - 1, "doesn't fit into 32 bits"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if int64(int(tt.now)) != tt.now {
+				t.Skip("int has 32 bits")
+			}
+			srv := newTestServerOpts{
+				addr:     "127.0.0.1:0",
+				protocol: tt.proto,
+				customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+					switch req.header.op {
+					case opStartup:
+						resp.writeHeader(0, opReady, req.header.stream)
+					case opOptions:
+						resp.writeHeader(0, opSupported, req.header.stream)
+						resp.writeShort(0)
+					default:
+						resp.writeHeader(0, opResult, req.header.stream)
+						resp.writeInt(resultKindVoid)
+					}
+					return nil
+				},
+			}.newServer(t, context.Background())
+			defer srv.Stop()
+			db, err := newTestSession(protoVersion(tt.proto), srv.Address)
+			require.NoError(t, err)
+			defer db.Close()
+
+			query := db.Query("void")
+			batch := db.Batch(LoggedBatch).Query("void")
+			if tt.keyspace != "" {
+				query.SetKeyspace(tt.keyspace)
+				batch.SetKeyspace(tt.keyspace)
+			}
+			if tt.now != 0 {
+				query.WithNowInSeconds(int(tt.now))
+				batch.WithNowInSeconds(int(tt.now))
+			}
+			for _, err := range []error{query.Exec(), batch.Exec()} {
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tt.wantErr)
+				}
+			}
 		})
 	}
 }

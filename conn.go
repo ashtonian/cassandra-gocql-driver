@@ -1605,6 +1605,11 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 	if qryOpts.pageSize > 0 {
 		params.pageSize = qryOpts.pageSize
 	}
+	err := c.checkV5Options(qryOpts.keyspace, qryOpts.nowInSecondsValue)
+	if err != nil {
+		iter.err = err
+		return iter
+	}
 	if c.version > protoVersion4 {
 		params.keyspace = qryOpts.keyspace
 		params.nowInSeconds = qryOpts.nowInSecondsValue
@@ -1853,6 +1858,24 @@ func (c *Conn) UseKeyspace(keyspace string) error {
 	return nil
 }
 
+// checkV5Options returns an error if the keyspace or now_in_seconds of a request can't be sent to the server.
+func (c *Conn) checkV5Options(keyspace string, nowInSeconds *int) error {
+	if c.version < protoVersion5 {
+		// a batch has the keyspace of the session by default
+		if keyspace != "" && keyspace != c.currentKeyspace {
+			return fmt.Errorf("gocql: setting the keyspace of a statement to %q requires protocol version 5, the connection uses %d", keyspace, c.version)
+		}
+		if nowInSeconds != nil {
+			return fmt.Errorf("gocql: setting now_in_seconds requires protocol version 5, the connection uses %d", c.version)
+		}
+		return nil
+	}
+	if nowInSeconds != nil && int64(*nowInSeconds) != int64(int32(*nowInSeconds)) {
+		return fmt.Errorf("gocql: now_in_seconds %d doesn't fit into 32 bits", *nowInSeconds)
+	}
+	return nil
+}
+
 func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
 	return c.executeBatchWithMetrics(ctx, b, nil)
 }
@@ -1870,6 +1893,11 @@ func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm
 		customPayload:         b.batchOpts.customPayload,
 	}
 
+	err := c.checkV5Options(b.batchOpts.keyspace, b.batchOpts.nowInSeconds)
+	if err != nil {
+		iter.err = err
+		return iter
+	}
 	if c.version > protoVersion4 {
 		req.keyspace = b.batchOpts.keyspace
 		req.nowInSeconds = b.batchOpts.nowInSeconds
