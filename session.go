@@ -214,10 +214,12 @@ func NewSession(cfg ClusterConfig) (*Session, error) {
 	)
 
 	if cfg.Metadata.CacheMode == Disabled && s.schemaListeners.hasSchemaChangeListeners() {
+		s.Close()
 		return nil, errors.New("Schema change listeners are not supported in Disabled metadata cache mode")
 	}
 
 	if cfg.Metadata.CacheMode == KeyspaceOnly && s.schemaListeners.hasNonKeyspaceSchemaChangeListeners() {
+		s.Close()
 		return nil, errors.New("Schema change listeners are not supported in KeyspaceOnly metadata cache mode")
 	}
 
@@ -227,6 +229,7 @@ func NewSession(cfg ClusterConfig) (*Session, error) {
 	//Check the TLS Config before trying to connect to anything external
 	connCfg, err := connConfig(&s.cfg)
 	if err != nil {
+		s.Close()
 		//TODO: Return a typed error
 		return nil, fmt.Errorf("gocql: unable to create session: %v", err)
 	}
