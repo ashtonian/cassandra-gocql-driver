@@ -481,18 +481,35 @@ func (f *framer) payload() {
 	f.flags |= flagCustomPayload
 }
 
+// frameReadError reports that a frame's body was not read to its end. The
+// reader is then part-way through the frame, where what follows is not the
+// header of the next one.
+type frameReadError struct {
+	err error
+}
+
+func (e *frameReadError) Error() string {
+	return e.err.Error()
+}
+
+func (e *frameReadError) Unwrap() error {
+	return e.err
+}
+
 // readFrame reads the body described by head from r into the framer's buffer,
 // decompressing it if the frame is compressed. A compressed body is read into
 // compressed first, which may be nil; it is not needed once readFrame returns,
 // so the caller can reuse it for the next frame.
 func (f *framer) readFrame(r io.Reader, head *frameHeader, compressed *scratchBuffer) error {
 	if head.length < 0 {
-		return fmt.Errorf("frame body length can not be less than 0: %d", head.length)
+		err := fmt.Errorf("frame body length can not be less than 0: %d", head.length)
+		return &frameReadError{err: err}
 	} else if head.length > maxFrameSize {
 		// need to free up the connection to be used again
 		_, err := io.CopyN(ioutil.Discard, r, int64(head.length))
 		if err != nil {
-			return fmt.Errorf("error whilst trying to discard frame with invalid length: %v", err)
+			err = fmt.Errorf("error whilst trying to discard frame with invalid length: %w", err)
+			return &frameReadError{err: err}
 		}
 		return ErrFrameTooBig
 	}
@@ -511,7 +528,8 @@ func (f *framer) readFrame(r io.Reader, head *frameHeader, compressed *scratchBu
 	// assume the underlying reader takes care of timeouts and retries
 	n, err := io.ReadFull(r, body)
 	if err != nil {
-		return fmt.Errorf("unable to read frame body: read %d/%d bytes: %v", n, head.length, err)
+		err = fmt.Errorf("unable to read frame body: read %d/%d bytes: %w", n, head.length, err)
+		return &frameReadError{err: err}
 	}
 
 	if isCompressed {
