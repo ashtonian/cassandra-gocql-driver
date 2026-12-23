@@ -40,7 +40,32 @@ func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, e
 }
 
 func (s SnappyCompressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, error) {
+	err := checkDecodedLength(src)
+	if err != nil {
+		return nil, err
+	}
 	return snappy.Decode(dst, src)
+}
+
+// The element of a snappy block that expands the most is a copy of
+// densestCopyLength bytes, which takes densestCopySize bytes.
+const (
+	densestCopyLength = 64
+	densestCopySize   = 3
+)
+
+// checkDecodedLength rejects a block that states a length which a block of
+// its size cannot decode to. The length is read from the connection, and is
+// checked before it is allocated.
+func checkDecodedLength(block []byte) error {
+	decodedLength, err := snappy.DecodedLen(block)
+	if err != nil {
+		return err
+	}
+	if uint64(decodedLength)*densestCopySize > uint64(len(block))*densestCopyLength {
+		return snappy.ErrCorrupt
+	}
+	return nil
 }
 
 func (s SnappyCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {
