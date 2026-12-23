@@ -1968,6 +1968,13 @@ func (c CollectionType) unmarshalListSet(data []byte, value interface{}) error {
 			return err
 		}
 		data = data[p:]
+		if n < 0 {
+			return unmarshalErrorf("negative list size %d", n)
+		}
+		// every element has a length of 4 bytes
+		if n > len(data)/4 {
+			return unmarshalErrorf("unmarshal list: unexpected eof")
+		}
 		if k == reflect.Array {
 			if rv.Len() != n {
 				return unmarshalErrorf("unmarshal list: array with wrong size")
@@ -2142,11 +2149,15 @@ func (c CollectionType) unmarshalMap(data []byte, value interface{}) error {
 	if n < 0 {
 		return unmarshalErrorf("negative map size %d", n)
 	}
+	data = data[p:]
+	// every key and every value has a length of 4 bytes
+	if n > len(data)/8 {
+		return unmarshalErrorf("unmarshal map: unexpected eof")
+	}
 	rv.Set(reflect.MakeMapWithSize(t, n))
 	if rv.Kind() == reflect.Interface {
 		rv = rv.Elem()
 	}
-	data = data[p:]
 	for i := 0; i < n; i++ {
 		m, p, err := readCollectionSize(data)
 		if err != nil {
@@ -2588,14 +2599,26 @@ func (tuple TupleTypeInfo) Marshal(value interface{}) ([]byte, error) {
 	return nil, marshalErrorf("cannot marshal %T into tuple. Accepted types: struct, []interface{}, array, slice, UnsetValue.", value)
 }
 
-func readBytes(p []byte) ([]byte, []byte) {
+func readBytes(p []byte) ([]byte, []byte, error) {
 	// TODO: really should use a framer
 	size := readInt(p)
 	p = p[4:]
 	if size < 0 {
-		return nil, p
+		return nil, p, nil
 	}
-	return p[:size], p[size:]
+	if int(size) > len(p) {
+		return nil, nil, unmarshalErrorf("unexpected eof: a value of %d bytes has %d left", size, len(p))
+	}
+	return p[:size], p[size:], nil
+}
+
+// readTupleElem reads the next element of a tuple. A value may end before the
+// last elements of its type, which are null then.
+func readTupleElem(p []byte) ([]byte, []byte, error) {
+	if len(p) < 4 {
+		return nil, p, nil
+	}
+	return readBytes(p)
 }
 
 // Unmarshal unmarshals the byte slice into the value.
@@ -2610,11 +2633,12 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		}
 		for i := range tuple.Elems {
 			// each element inside data is a [bytes]
-			var p []byte
-			if len(data) >= 4 {
-				p, data = readBytes(data)
+			p, rest, err := readTupleElem(data)
+			if err != nil {
+				return err
 			}
-			err := Unmarshal(tuple.Elems[i], p, v[i])
+			data = rest
+			err = Unmarshal(tuple.Elems[i], p, v[i])
 			if err != nil {
 				return err
 			}
@@ -2624,11 +2648,12 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		s := make([]interface{}, len(tuple.Elems))
 		for i := range tuple.Elems {
 			// each element inside data is a [bytes]
-			var p []byte
-			if len(data) >= 4 {
-				p, data = readBytes(data)
+			p, rest, err := readTupleElem(data)
+			if err != nil {
+				return err
 			}
-			err := Unmarshal(tuple.Elems[i], p, &s[i])
+			data = rest
+			err = Unmarshal(tuple.Elems[i], p, &s[i])
 			if err != nil {
 				return err
 			}
@@ -2654,10 +2679,11 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		}
 
 		for i := range tuple.Elems {
-			var p []byte
-			if len(data) >= 4 {
-				p, data = readBytes(data)
+			p, rest, err := readTupleElem(data)
+			if err != nil {
+				return err
 			}
+			data = rest
 
 			// handle null data
 			if p == nil && rv.Field(i).Kind() == reflect.Ptr {
@@ -2682,10 +2708,11 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 		}
 
 		for i := range tuple.Elems {
-			var p []byte
-			if len(data) >= 4 {
-				p, data = readBytes(data)
+			p, rest, err := readTupleElem(data)
+			if err != nil {
+				return err
 			}
+			data = rest
 
 			// handle null data
 			if p == nil && rv.Index(i).Kind() == reflect.Ptr {
@@ -2957,8 +2984,11 @@ func (udt UDTTypeInfo) Unmarshal(data []byte, value interface{}) error {
 				return unmarshalErrorf("can not unmarshal UDT: field [%d]%s: unexpected eof", id, e.Name)
 			}
 
-			var p []byte
-			p, data = readBytes(data)
+			p, rest, err := readBytes(data)
+			if err != nil {
+				return unmarshalErrorf("can not unmarshal UDT: field [%d]%s: %s", id, e.Name, err)
+			}
+			data = rest
 			if err := v.UnmarshalUDT(e.Name, e.Type, p); err != nil {
 				return err
 			}
@@ -3015,8 +3045,11 @@ func (udt UDTTypeInfo) Unmarshal(data []byte, value interface{}) error {
 			return unmarshalErrorf("can not unmarshal UDT: field [%d]%s: unexpected eof", id, e.Name)
 		}
 
-		var p []byte
-		p, data = readBytes(data)
+		p, rest, err := readBytes(data)
+		if err != nil {
+			return unmarshalErrorf("can not unmarshal UDT: field [%d]%s: %s", id, e.Name, err)
+		}
+		data = rest
 
 		f, ok := fields[e.Name]
 		if !ok {
@@ -3059,8 +3092,11 @@ func (udt UDTTypeInfo) unmarshalIntoMap(data []byte, dstMap *map[string]interfac
 			return unmarshalErrorf("can not unmarshal UDT: field [%d]%s: unexpected eof", id, e.Name)
 		}
 
-		var p []byte
-		p, data = readBytes(data)
+		p, rest, err := readBytes(data)
+		if err != nil {
+			return unmarshalErrorf("can not unmarshal UDT: field [%d]%s: %s", id, e.Name, err)
+		}
+		data = rest
 
 		v := reflect.New(reflect.TypeOf(e.Type.Zero()))
 		if err := Unmarshal(e.Type, p, v.Interface()); err != nil {
