@@ -1178,7 +1178,8 @@ type resultMetadata struct {
 
 	// this is a count of the total number of columns which can be scanned,
 	// it is at minimum len(columns) but may be larger, for instance when a column
-	// is a UDT or tuple.
+	// is a UDT or tuple. A tuple is scanned into a value for each element but is
+	// bound as one value, so for bind markers use len(columns).
 	actualColCount int
 
 	newMetadataID []byte

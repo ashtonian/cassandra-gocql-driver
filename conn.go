@@ -1717,8 +1717,8 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 			return iter
 		}
 
-		if len(values) != info.request.actualColCount {
-			iter.err = fmt.Errorf("gocql: expected %d values send got %d", info.request.actualColCount, len(values))
+		if len(values) != len(info.request.columns) {
+			iter.err = fmt.Errorf("gocql: expected %d values send got %d", len(info.request.columns), len(values))
 			return iter
 		}
 
@@ -1999,19 +1999,18 @@ func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm
 				}
 			}
 
-			if len(values) != info.request.actualColCount {
-				iter.err = fmt.Errorf("gocql: batch statement %d expected %d values send got %d", i, info.request.actualColCount, len(values))
+			if len(values) != len(info.request.columns) {
+				iter.err = fmt.Errorf("gocql: batch statement %d expected %d values send got %d", i, len(info.request.columns), len(values))
 				return iter
 			}
 
 			batchStmt.preparedID = info.id
 			stmts[string(info.id)] = entry.Stmt
 
-			batchStmt.values = make([]queryValues, info.request.actualColCount)
+			batchStmt.values = make([]queryValues, len(values))
 
-			for j := 0; j < info.request.actualColCount; j++ {
+			for j, value := range values {
 				v := &batchStmt.values[j]
-				value := values[j]
 				typ := info.request.columns[j].TypeInfo
 				if err := marshalQueryValue(typ, value, v); err != nil {
 					iter.err = err
