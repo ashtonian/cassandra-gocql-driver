@@ -529,6 +529,9 @@ func (s *startupCoordinator) authenticateHandshake(ctx context.Context, authFram
 			}
 			return nil
 		case *authChallengeFrame:
+			if challenger == nil {
+				return fmt.Errorf("gocql: %q sent a challenge that the authenticator %T doesn't answer", authFrame.class, s.conn.auth)
+			}
 			resp, challenger, err = challenger.Challenge(v.data)
 			if err != nil {
 				return err
@@ -663,15 +666,17 @@ func (c *Conn) heartBeat(ctx context.Context) {
 			continue
 		}
 
-		switch resp.(type) {
+		switch actualResp := resp.(type) {
 		case *supportedFrame:
 			// Everything ok
 			sleepTime = 5 * time.Second
 			failures = 0
 		case error:
-			// TODO: should we do something here?
+			c.logger.Debug("Connection heartbeat failed.", NewLogFieldError("err", actualResp))
+			failures++
 		default:
-			panic(fmt.Sprintf("gocql: unknown frame in response to options: %T", resp))
+			c.logger.Error("Unknown frame in response to options.", NewLogFieldString("frame_type", fmt.Sprintf("%T", resp)))
+			failures++
 		}
 	}
 }
