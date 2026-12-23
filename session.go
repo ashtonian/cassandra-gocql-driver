@@ -2453,6 +2453,8 @@ type PreparedMetadata struct {
 }
 
 type ObservedQuery struct {
+	// Keyspace is the keyspace the query ran in: the one set with Query.SetKeyspace,
+	// which needs protocol 5, or else the keyspace of the session.
 	Keyspace  string
 	Statement string
 
@@ -2528,6 +2530,8 @@ type QueryObserver interface {
 }
 
 type ObservedBatch struct {
+	// Keyspace is the keyspace the batch ran in: the one set with Batch.SetKeyspace,
+	// which needs protocol 5, or else the keyspace of the session.
 	Keyspace   string
 	Statements []string
 
