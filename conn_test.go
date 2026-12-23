@@ -1638,3 +1638,70 @@ func TestObserveQueryByteMetrics(t *testing.T) {
 		})
 	}
 }
+
+// A tuple takes one bind marker and one value, although it is scanned into a
+// value for each of its elements.
+func TestBindTuple(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup:
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case opPrepare:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindPrepared)
+				resp.writeShortBytes([]byte("id"))
+				resp.writeInt(int32(flagGlobalTableSpec))
+				resp.writeInt(2) // columns
+				resp.writeInt(0) // partition key columns
+				resp.writeString("ks")
+				resp.writeString("tbl")
+				resp.writeString("id")
+				resp.writeShort(uint16(TypeInt))
+				resp.writeString("coord")
+				resp.writeShort(uint16(TypeTuple))
+				resp.writeShort(2)
+				resp.writeShort(uint16(TypeInt))
+				resp.writeShort(uint16(TypeInt))
+				resp.writeInt(int32(flagNoMetaData))
+				resp.writeInt(0)
+			case opExecute, opBatch:
+				want := []byte("\x00\x02" + "\x00\x00\x00\x04\x00\x00\x00\x01" +
+					"\x00\x00\x00\x10\x00\x00\x00\x04\x00\x00\x00\x0c\x00\x00\x00\x04\xff\xff\xff\xde")
+				if !bytes.Contains(req.buf, want) {
+					resp.writeHeader(0, opError, req.header.stream)
+					resp.writeInt(ErrCodeInvalid)
+					resp.writeString(fmt.Sprintf("unexpected values: % x", req.buf))
+					return nil
+				}
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, ctx)
+	defer srv.Stop()
+
+	db, err := newTestSession(protoVersion4, srv.Address)
+	require.NoError(t, err)
+	defer db.Close()
+
+	const stmt = "INSERT INTO tbl (id, coord) VALUES (?, ?)"
+	for _, coord := range []interface{}{[]interface{}{12, -34}, [2]int{12, -34}, struct{ X, Y int }{12, -34}} {
+		t.Run(fmt.Sprintf("%T", coord), func(t *testing.T) {
+			require.NoError(t, db.Query(stmt, 1, coord).Exec())
+			require.NoError(t, db.Batch(LoggedBatch).Query(stmt, 1, coord).Exec())
+		})
+	}
+
+	require.EqualError(t, db.Query(stmt, 1, 12, -34).Exec(), "gocql: expected 2 values send got 3")
+	require.EqualError(t, db.Batch(LoggedBatch).Query(stmt, 1).Exec(), "gocql: batch statement 0 expected 2 values send got 1")
+}
