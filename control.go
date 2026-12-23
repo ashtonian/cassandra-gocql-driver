@@ -525,7 +525,9 @@ func (c *controlConn) HandleError(conn *Conn, err error, closed bool) {
 		NewLogFieldString("host_id", conn.host.HostID()),
 		NewLogFieldError("err", err))
 
-	c.reconnect()
+	// A failed write is handled by the goroutine that wrote. That can be the one
+	// that refreshes the ring or the schema, and a reconnect waits for both.
+	go c.reconnect()
 }
 
 func (c *controlConn) getConn() *connHost {
