@@ -394,7 +394,7 @@ func (r *roundRobinHostPolicy) Init(*Session)                       {}
 
 func (r *roundRobinHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	nextStartOffset := atomic.AddUint64(&r.lastUsedHostIdx, 1)
-	return roundRobbin(int(nextStartOffset), r.hosts.get())
+	return roundRobbin(nextStartOffset, r.hosts.get())
 }
 
 func (r *roundRobinHostPolicy) AddHost(host *HostInfo) {
@@ -884,7 +884,10 @@ func (d *dcAwareRR) MetadataRequired() bool {
 //
 // For tiered and DC-aware strategy:
 // roundRobbin(offset, localHosts, remoteHosts)
-func roundRobbin(shift int, hosts ...[]*HostInfo) NextHost {
+//
+// The offset is a policy's pick counter. It stays unsigned until it is an
+// index, because it passes the range of int on 32-bit platforms.
+func roundRobbin(shift uint64, hosts ...[]*HostInfo) NextHost {
 	currentLayer := 0
 	currentlyObserved := 0
 
@@ -906,7 +909,8 @@ func roundRobbin(shift int, hosts ...[]*HostInfo) NextHost {
 					break
 				}
 
-				h := hosts[currentLayer][(shift+currentlyObserved)%currentLayerSize]
+				index := (shift + uint64(currentlyObserved)) % uint64(currentLayerSize)
+				h := hosts[currentLayer][index]
 
 				if h.IsUp() {
 					return (*selectedHost)(h)
@@ -919,7 +923,7 @@ func roundRobbin(shift int, hosts ...[]*HostInfo) NextHost {
 
 func (d *dcAwareRR) Pick(q ExecutableStatement) NextHost {
 	nextStartOffset := atomic.AddUint64(&d.lastUsedHostIdx, 1)
-	return roundRobbin(int(nextStartOffset), d.localHosts.get(), d.remoteHosts.get())
+	return roundRobbin(nextStartOffset, d.localHosts.get(), d.remoteHosts.get())
 }
 
 // RackAwareRoundRobinPolicy is a host selection policies which will prioritize and
@@ -981,7 +985,7 @@ func (d *rackAwareRR) HostDown(host *HostInfo) { d.RemoveHost(host) }
 
 func (d *rackAwareRR) Pick(q ExecutableStatement) NextHost {
 	nextStartOffset := atomic.AddUint64(&d.lastUsedHostIdx, 1)
-	return roundRobbin(int(nextStartOffset), d.hosts[0].get(), d.hosts[1].get(), d.hosts[2].get())
+	return roundRobbin(nextStartOffset, d.hosts[0].get(), d.hosts[1].get(), d.hosts[2].get())
 }
 
 func (d *rackAwareRR) MetadataRequired() bool {

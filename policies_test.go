@@ -35,8 +35,11 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -63,6 +66,46 @@ func TestRoundRobbin(t *testing.T) {
 	}
 	if len(got) != len(hosts) {
 		t.Fatalf("expected %d hosts got %d", len(hosts), len(got))
+	}
+}
+
+// The round-robin policies start a pick at a counter that passes the range of
+// int: after 2^31 picks on 32-bit platforms, and after 2^63 on the others.
+func TestHostPolicy_RoundRobinCounterBeyondInt(t *testing.T) {
+	hosts := []*HostInfo{
+		{hostId: "0", connectAddress: net.IPv4(10, 0, 0, 1), dataCenter: "local", rack: "local"},
+		{hostId: "1", connectAddress: net.IPv4(10, 0, 0, 2), dataCenter: "local", rack: "local"},
+		{hostId: "2", connectAddress: net.IPv4(10, 0, 0, 3), dataCenter: "local", rack: "local"},
+	}
+	roundRobin := RoundRobinHostPolicy().(*roundRobinHostPolicy)
+	dcAware := DCAwareRoundRobinPolicy("local").(*dcAwareRR)
+	rackAware := RackAwareRoundRobinPolicy("local", "local").(*rackAwareRR)
+	tests := []struct {
+		name    string
+		policy  HostSelectionPolicy
+		counter *uint64
+	}{
+		{name: "round robin", policy: roundRobin, counter: &roundRobin.lastUsedHostIdx},
+		{name: "DC aware", policy: dcAware, counter: &dcAware.lastUsedHostIdx},
+		{name: "rack aware", policy: rackAware, counter: &rackAware.lastUsedHostIdx},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, host := range hosts {
+				tt.policy.AddHost(host)
+			}
+			for _, counter := range []uint64{1<<31 - 2, 1<<32 - 2, 1<<63 - 2, 1<<64 - 2} {
+				atomic.StoreUint64(tt.counter, counter)
+				for i := 0; i < 4; i++ {
+					picked := 0
+					next := tt.policy.Pick(nil)
+					for host := next(); host != nil; host = next() {
+						picked++
+					}
+					assert.Equal(t, len(hosts), picked, "pick %d with the counter set to %d", i, counter)
+				}
+			}
+		})
 	}
 }
 
