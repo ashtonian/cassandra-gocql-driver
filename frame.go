@@ -342,9 +342,11 @@ type ObservedFrameHeader struct {
 	Opcode  frameOp
 	Length  int32
 
-	// StartHeader is the time we started reading the frame header off the network connection.
+	// Start is the time we started reading the frame header off the network connection.
+	// With protocol 5 this is the start of the segment that has the header, so frames in the same segment
+	// have the same times.
 	Start time.Time
-	// EndHeader is the time we finished reading the frame header off the network connection.
+	// End is the time we finished reading the frame header, or its segment, off the network connection.
 	End time.Time
 
 	// Host is Host of the connection the frame header was read from.
