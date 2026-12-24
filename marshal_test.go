@@ -39,16 +39,20 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.in/inf.v0"
-
 	"github.com/stretchr/testify/require"
+	"gopkg.in/inf.v0"
 )
 
 type AliasInt int
+
 type AliasUint uint
+
 type AliasUint8 uint8
+
 type AliasUint16 uint16
+
 type AliasUint32 uint32
+
 type AliasUint64 uint64
 
 var marshalTests = []struct {
@@ -58,6 +62,7 @@ var marshalTests = []struct {
 	MarshalError   error
 	UnmarshalError error
 }{
+
 	{
 		varcharLikeTypeInfo{typ: TypeVarchar},
 		[]byte("hello world"),
@@ -1078,6 +1083,7 @@ var unmarshalTests = []struct {
 	Value          interface{}
 	UnmarshalError error
 }{
+
 	{
 		smallIntTypeInfo{},
 		[]byte("\xff\xff"),
@@ -1674,6 +1680,7 @@ type CustomString string
 func (c CustomString) MarshalCQL(info TypeInfo) ([]byte, error) {
 	return []byte(strings.ToUpper(string(c))), nil
 }
+
 func (c *CustomString) UnmarshalCQL(info TypeInfo, data []byte) error {
 	*c = CustomString(strings.ToLower(string(data)))
 	return nil
@@ -3101,4 +3108,48 @@ func TestUnmarshalMalformedLengths(t *testing.T) {
 		require.Error(t, Unmarshal(mapType, manyElements, &m))
 		require.Nil(t, m)
 	})
+}
+
+func TestMarshalDateBeforeEpoch(t *testing.T) {
+	tests := []struct {
+		name  string
+		value interface{}
+		want  string
+	}{
+		{"time just before the epoch", time.Date(1969, 12, 31, 23, 59, 59, 999000000, time.UTC), "1969-12-31"},
+		{"time at noon", time.Date(1969, 12, 31, 12, 0, 0, 0, time.UTC), "1969-12-31"},
+		{"time at midnight", time.Date(1969, 12, 31, 0, 0, 0, 0, time.UTC), "1969-12-31"},
+		{"time in another zone", time.Date(1950, 6, 15, 3, 0, 0, 0, time.FixedZone("", 5*60*60)), "1950-06-14"},
+		{"milliseconds just before the epoch", int64(-1), "1969-12-31"},
+		{"milliseconds of a whole day", -millisecondsInADay, "1969-12-31"},
+		{"milliseconds past a whole day", -millisecondsInADay - 1, "1969-12-30"},
+		{"string", "1969-12-31", "1969-12-31"},
+		{"time after the epoch", time.Date(2024, 2, 29, 23, 59, 59, 0, time.UTC), "2024-02-29"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := Marshal(dateTypeInfo{}, tt.value)
+			require.NoError(t, err)
+			var got string
+			require.NoError(t, Unmarshal(dateTypeInfo{}, data, &got))
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMarshalDateOutOfRange(t *testing.T) {
+	for _, value := range []interface{}{int64(math.MaxInt64), int64(math.MinInt64), time.Unix(math.MaxInt32*86400+86400, 0)} {
+		_, err := Marshal(dateTypeInfo{}, value)
+		require.Error(t, err, "%v", value)
+	}
+}
+
+func TestUnmarshalDateInvalidLength(t *testing.T) {
+	for _, data := range [][]byte{{0}, {0x80, 0}, {0x80, 0, 0}, {0x80, 0, 0, 0, 0}} {
+		for _, dest := range []interface{}{new(time.Time), new(string), new(interface{})} {
+			require.NotPanics(t, func() {
+				require.Error(t, Unmarshal(dateTypeInfo{}, data, dest))
+			}, "%d bytes into %T", len(data), dest)
+		}
+	}
 }
