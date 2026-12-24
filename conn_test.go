@@ -2327,3 +2327,79 @@ func TestBindTuple(t *testing.T) {
 	require.EqualError(t, db.Query(stmt, 1, 12, -34).Exec(), "gocql: expected 2 values send got 3")
 	require.EqualError(t, db.Batch(LoggedBatch).Query(stmt, 1).Exec(), "gocql: batch statement 0 expected 2 values send got 1")
 }
+
+func TestAuthChallengeWithoutChallenger(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case opStartup:
+				resp.writeHeader(0, opAuthenticate, req.header.stream)
+				resp.writeString("com.example.TwoStepAuthenticator")
+			case opAuthResponse:
+				resp.writeHeader(0, opAuthChallenge, req.header.stream)
+				resp.writeBytes([]byte("one-time password"))
+			}
+			return nil
+		},
+	}.newServer(t, ctx)
+	defer srv.Stop()
+
+	cluster := testCluster(protoVersion4, srv.Address)
+	cluster.Authenticator = PasswordAuthenticator{Username: "user", Password: "pass"}
+	cfg, err := connConfig(cluster)
+	require.NoError(t, err)
+	host, err := NewHostInfoFromAddrPort(net.IPv4(127, 0, 0, 1), srv.listen.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, err)
+
+	session := &Session{cfg: *cluster, types: GlobalTypes, logger: nopLogger{}}
+	_, err = session.dial(ctx, host, cfg, connErrorHandlerFn(func(*Conn, error, bool) {}))
+	require.ErrorContains(t, err, "doesn't answer")
+}
+
+func TestConnHeartbeatUnexpectedFrame(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var started atomic.Bool
+	unexpected := make(chan struct{}, 10)
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch {
+			case req.header.op == opStartup:
+				resp.writeHeader(0, opReady, req.header.stream)
+				started.Store(true)
+			case req.header.op == opOptions && !started.Load():
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case req.header.op == opOptions:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+				unexpected <- struct{}{}
+			default:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, ctx)
+	defer srv.Stop()
+
+	cluster := testCluster(protoVersion4, srv.Address)
+	cluster.NumConns = 1
+	db, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer db.Close()
+
+	// the second heartbeat is sent after the first reply was handled
+	<-unexpected
+	<-unexpected
+	require.NoError(t, db.Query("void").Exec())
+}
