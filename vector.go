@@ -53,7 +53,13 @@ func (v vectorCQLType) TypeInfoFromString(proto int, name string) (TypeInfo, err
 	if err != nil {
 		return nil, err
 	}
-	dim, _ := strconv.Atoi(params[1])
+	dim, err := strconv.Atoi(params[1])
+	if err != nil {
+		return nil, fmt.Errorf("invalid number of vector dimensions %q: %w", params[1], err)
+	}
+	if dim <= 0 {
+		return nil, fmt.Errorf("invalid number of vector dimensions %d", dim)
+	}
 	return VectorType{
 		SubType:    subType,
 		Dimensions: dim,
@@ -148,6 +154,17 @@ func (v VectorType) Unmarshal(data []byte, value interface{}) error {
 			rv.Set(reflect.Zero(t))
 			return nil
 		}
+		if v.Dimensions <= 0 {
+			return unmarshalErrorf("unmarshal vector: invalid number of dimensions %d", v.Dimensions)
+		}
+		variableLength := isVectorVariableLengthType(v.SubType)
+		// every element takes at least one byte, its length if that is variable
+		if len(data) < v.Dimensions {
+			return unmarshalErrorf("unmarshal vector: %d bytes are not enough for %d dimensions", len(data), v.Dimensions)
+		}
+		if !variableLength && len(data)%v.Dimensions != 0 {
+			return unmarshalErrorf("unmarshal vector: %d bytes can not be divided into %d dimensions", len(data), v.Dimensions)
+		}
 		if k == reflect.Array {
 			if rv.Len() != v.Dimensions {
 				return unmarshalErrorf("unmarshal vector: array of size %d cannot store vector of %d dimensions", rv.Len(), v.Dimensions)
@@ -160,26 +177,20 @@ func (v VectorType) Unmarshal(data []byte, value interface{}) error {
 		}
 		elemSize := len(data) / v.Dimensions
 		for i := 0; i < v.Dimensions; i++ {
-			offset := 0
-			if isVectorVariableLengthType(v.SubType) {
+			if variableLength {
 				m, p, err := readUnsignedVInt(data)
 				if err != nil {
 					return err
 				}
-				elemSize = int(m)
-				offset = p
-			}
-			if offset > 0 {
-				data = data[offset:]
-			}
-			var unmarshalData []byte
-			if elemSize >= 0 {
-				if len(data) < elemSize {
+				data = data[p:]
+				// compare before converting, a length over math.MaxInt is negative as an int
+				if m > uint64(len(data)) {
 					return unmarshalErrorf("unmarshal vector: unexpected eof")
 				}
-				unmarshalData = data[:elemSize]
-				data = data[elemSize:]
+				elemSize = int(m)
 			}
+			unmarshalData := data[:elemSize]
+			data = data[elemSize:]
 			err := Unmarshal(v.SubType, unmarshalData, rv.Index(i).Addr().Interface())
 			if err != nil {
 				return unmarshalErrorf("failed to unmarshal %s into %T: %s", v.SubType, unmarshalData, err.Error())
