@@ -1617,7 +1617,7 @@ func (q *Query) GetHostID() string {
 // SetKeyspace will enable keyspace flag on the query.
 // It allows to specify the keyspace that the query should be executed in
 //
-// Only available on protocol >= 5.
+// Only available on protocol >= 5, the statement fails with an older one.
 func (q *Query) SetKeyspace(keyspace string) *Query {
 	q.keyspace = keyspace
 	return q
@@ -1626,7 +1626,7 @@ func (q *Query) SetKeyspace(keyspace string) *Query {
 // WithNowInSeconds will enable the with now_in_seconds flag on the query.
 // Also, it allows to define now_in_seconds value.
 //
-// Only available on protocol >= 5.
+// Only available on protocol >= 5, the statement fails with an older one.
 func (q *Query) WithNowInSeconds(now int) *Query {
 	q.nowInSecondsValue = &now
 	return q
@@ -2323,7 +2323,7 @@ func createRoutingKey(meta *StatementMetadata, values []interface{}) ([]byte, er
 // SetKeyspace will enable keyspace flag on the query.
 // It allows to specify the keyspace that the query should be executed in
 //
-// Only available on protocol >= 5.
+// Only available on protocol >= 5, the statement fails with an older one.
 func (b *Batch) SetKeyspace(keyspace string) *Batch {
 	b.keyspace = keyspace
 	return b
@@ -2332,7 +2332,7 @@ func (b *Batch) SetKeyspace(keyspace string) *Batch {
 // WithNowInSeconds will enable the with now_in_seconds flag on the query.
 // Also, it allows to define now_in_seconds value.
 //
-// Only available on protocol >= 5.
+// Only available on protocol >= 5, the statement fails with an older one.
 func (b *Batch) WithNowInSeconds(now int) *Batch {
 	b.nowInSeconds = &now
 	return b
