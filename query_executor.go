@@ -71,8 +71,9 @@ type internalRequest interface {
 }
 
 type queryExecutor struct {
-	pool   *policyConnPool
-	policy HostSelectionPolicy
+	pool            *policyConnPool
+	policy          HostSelectionPolicy
+	payloadListener ResponsePayloadListener
 }
 
 type StatementType int
@@ -277,8 +278,25 @@ func (q *queryExecutor) attemptQuery(ctx context.Context, iRequest internalReque
 		interceptor.InterceptPostAttempt(res, iter.err)
 	}
 	iRequest.recordAttempt(attempt, q.pool.keyspace, end, start, iter, conn.host, bm)
+	q.notifyPayload(iRequest, iter, conn.host)
 
 	return iter
+}
+
+func (q *queryExecutor) notifyPayload(request internalRequest, iter *Iter, host *HostInfo) {
+	if q.payloadListener == nil {
+		return
+	}
+	payload := iter.GetCustomPayload()
+	if len(payload) == 0 {
+		return
+	}
+	q.payloadListener.OnResponsePayload(ResponsePayloadEvent{
+		Host:     host,
+		Keyspace: request.Keyspace(),
+		Table:    request.Table(),
+		Payload:  payload,
+	})
 }
 
 func (q *queryExecutor) speculate(ctx context.Context, qry internalRequest, sp SpeculativeExecutionPolicy,

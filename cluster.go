@@ -274,6 +274,10 @@ type ClusterConfig struct {
 	// created from this session.
 	ConnectObserver ConnectObserver
 
+	// ResponsePayloadListener is notified of the custom payloads in the responses to all queries and batches of the
+	// session. Use [Iter.GetCustomPayload] to read the payload of a single response.
+	ResponsePayloadListener ResponsePayloadListener
+
 	// FrameHeaderObserver will set the provided frame header observer on all frames' headers created from this session.
 	// Use it to collect metrics / stats from frames by providing an implementation of FrameHeaderObserver.
 	FrameHeaderObserver FrameHeaderObserver

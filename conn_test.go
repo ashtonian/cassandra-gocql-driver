@@ -1679,3 +1679,100 @@ func TestWarningsAndPayloadWithoutRows(t *testing.T) {
 		})
 	}
 }
+
+type payloadRecorder struct {
+	mu     sync.Mutex
+	events []ResponsePayloadEvent
+}
+
+func (r *payloadRecorder) OnResponsePayload(event ResponsePayloadEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+}
+
+func (r *payloadRecorder) take() []ResponsePayloadEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events := r.events
+	r.events = nil
+	return events
+}
+
+func TestResponsePayloadListener(t *testing.T) {
+	payload := map[string][]byte{"key": []byte("value")}
+	var failures int32
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			stream := req.header.stream
+			switch req.header.op {
+			case opStartup:
+				resp.writeHeader(0, opReady, stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, stream)
+				resp.writeShort(0)
+			case opPrepare:
+				// the only bind marker is the partition key of ks.tbl
+				resp.writeHeader(0, opResult, stream)
+				resp.writeInt(resultKindPrepared)
+				resp.writeShortBytes([]byte("id"))
+				resp.writeInt(int32(flagGlobalTableSpec))
+				resp.writeInt(1)
+				resp.writeInt(1)
+				resp.writeShort(0)
+				resp.writeString("ks")
+				resp.writeString("tbl")
+				resp.writeString("k")
+				resp.writeShort(uint16(TypeInt))
+				resp.writeInt(int32(flagNoMetaData))
+				resp.writeInt(0)
+			case opExecute:
+				if atomic.AddInt32(&failures, -1) >= 0 {
+					resp.writeHeader(flagCustomPayload, opError, stream)
+					resp.writeBytesMap(payload)
+					resp.writeInt(int32(ErrCodeOverloaded))
+					resp.writeString("overloaded")
+					return nil
+				}
+				resp.writeHeader(flagCustomPayload, opResult, stream)
+				resp.writeBytesMap(payload)
+				resp.writeInt(resultKindVoid)
+			case opBatch:
+				resp.writeHeader(flagCustomPayload, opResult, stream)
+				resp.writeBytesMap(payload)
+				resp.writeInt(resultKindVoid)
+			default:
+				resp.writeHeader(0, opResult, stream)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, context.Background())
+	defer srv.Stop()
+
+	recorder := &payloadRecorder{}
+	cluster := testCluster(protoVersion4, srv.Address)
+	cluster.ResponsePayloadListener = recorder
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer session.Close()
+
+	const stmt = "INSERT INTO ks.tbl (k) VALUES (?)"
+	host := session.GetHosts()[0]
+	fromTable := ResponsePayloadEvent{Host: host, Keyspace: "ks", Table: "tbl", Payload: payload}
+
+	require.NoError(t, session.Query("no payload").Exec())
+	require.Empty(t, recorder.take())
+
+	require.NoError(t, session.Query(stmt, 1).Exec())
+	require.Equal(t, []ResponsePayloadEvent{fromTable}, recorder.take())
+
+	atomic.StoreInt32(&failures, 1)
+	require.Error(t, session.Query(stmt, 1).Exec())
+	require.Equal(t, []ResponsePayloadEvent{fromTable}, recorder.take())
+
+	require.NoError(t, session.Batch(LoggedBatch).Query("no bind markers").Exec())
+	require.Equal(t, []ResponsePayloadEvent{{Host: host, Payload: payload}}, recorder.take())
+}

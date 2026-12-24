@@ -863,6 +863,9 @@
 //
 // Also, if there is a need to know when the session is ready to be used, you can register a [SessionReadyListener].
 //
+// Servers can add a custom payload to a response. To be notified of the payloads in the responses to all queries and
+// batches, set ClusterConfig.ResponsePayloadListener to a [ResponsePayloadListener].
+//
 // Consider using multiplexer types like [SchemaListenersMux], [HostListenersMux], and [SessionReadyListenersMux]
 // if you need to have multiple listeners for the same event.
 //
