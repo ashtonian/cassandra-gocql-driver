@@ -48,9 +48,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -495,6 +494,7 @@ type testRetryPolicy struct {
 func (t *testRetryPolicy) Attempt(qry RetryableQuery) bool {
 	return qry.Attempts() <= t.NumRetries
 }
+
 func (t *testRetryPolicy) GetRetryType(err error) RetryType {
 	return Retry
 }
@@ -1725,4 +1725,45 @@ func readStringMap(f *framer) (map[string]string, error) {
 		}
 	}
 	return m, nil
+}
+
+// TestWarningsAndPayloadWithoutRows checks that the warnings and the custom
+// payload of a response that has no rows can be read from the Iter.
+func TestWarningsAndPayloadWithoutRows(t *testing.T) {
+	warnings := []string{"the batch is too large"}
+	payload := map[string][]byte{"key": []byte("value")}
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: defaultProto,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup:
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			default:
+				resp.writeHeader(flagWarning|flagCustomPayload, opResult, req.header.stream)
+				resp.writeStringList(warnings)
+				resp.writeBytesMap(payload)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, context.Background())
+	defer srv.Stop()
+	session, err := newTestSession(defaultProto, srv.Address)
+	require.NoError(t, err)
+	defer session.Close()
+
+	for name, iter := range map[string]*Iter{
+		"query": session.Query("void").Iter(),
+		"batch": session.Batch(LoggedBatch).Query("void").Iter(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, warnings, iter.Warnings())
+			require.Equal(t, payload, iter.GetCustomPayload())
+			require.NoError(t, iter.Close())
+		})
+	}
 }
