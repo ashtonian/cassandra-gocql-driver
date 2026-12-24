@@ -2181,10 +2181,11 @@ func (c *Conn) awaitSchemaAgreementWithMetrics(ctx context.Context, timeout time
 	var schemaVersion string
 	var rows []map[string]interface{}
 
-	endDeadline := time.Now().Add(timeout)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	for time.Now().Before(endDeadline) {
-		iter := c.querySystemPeersWithMetrics(ctx, c.host.version, bm)
+	for waitCtx.Err() == nil {
+		iter := c.querySystemPeersWithMetrics(waitCtx, c.host.version, bm)
 
 		versions = make(map[string]struct{})
 
@@ -2211,7 +2212,7 @@ func (c *Conn) awaitSchemaAgreementWithMetrics(ctx context.Context, timeout time
 			goto cont
 		}
 
-		iter = c.queryWithMetrics(ctx, bm, localSchemas)
+		iter = c.queryWithMetrics(waitCtx, bm, localSchemas)
 		for iter.Scan(&schemaVersion) {
 			versions[schemaVersion] = struct{}{}
 			schemaVersion = ""
@@ -2226,13 +2227,18 @@ func (c *Conn) awaitSchemaAgreementWithMetrics(ctx context.Context, timeout time
 		}
 
 	cont:
+		if err != nil && c.Closed() {
+			return err
+		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-waitCtx.Done():
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}

@@ -2177,3 +2177,69 @@ func TestCreateRoutingKeyNamedValues(t *testing.T) {
 		require.Equal(t, want, got)
 	}
 }
+
+func TestSchemaAgreementWaitIsBounded(t *testing.T) {
+	const limit = 10 * time.Second
+	tests := []struct {
+		name          string
+		maxWait       time.Duration
+		closeOnSchema bool
+	}{
+		{"server doesn't answer", 50 * time.Millisecond, false},
+		{"connection is closed", time.Minute, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := newTestServerOpts{
+				addr:     "127.0.0.1:0",
+				protocol: protoVersion4,
+				customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+					switch {
+					case req.header.op == opStartup:
+						resp.writeHeader(0, opReady, req.header.stream)
+					case req.header.op == opOptions:
+						resp.writeHeader(0, opSupported, req.header.stream)
+						resp.writeShort(0)
+					case strings.Contains(string(req.buf), "CREATE"):
+						resp.writeHeader(0, opResult, req.header.stream)
+						resp.writeInt(resultKindSchemaChanged)
+						resp.writeString("CREATED")
+						resp.writeString("KEYSPACE")
+						resp.writeString("ks")
+					default:
+						<-release
+						resp.writeHeader(0, opResult, req.header.stream)
+						resp.writeInt(resultKindVoid)
+					}
+					return nil
+				},
+			}.newServer(t, context.Background())
+			defer srv.Stop()
+			defer close(release)
+
+			cluster := testCluster(protoVersion4, srv.Address)
+			cluster.NumConns = 1
+			cluster.Timeout = 2 * limit
+			cluster.MaxWaitSchemaAgreement = tt.maxWait
+			db, err := cluster.CreateSession()
+			require.NoError(t, err)
+			defer db.Close()
+
+			if tt.closeOnSchema {
+				time.AfterFunc(50*time.Millisecond, func() {
+					pool, _ := db.pool.getPool(db.ring.allHosts()[0])
+					pool.Pick().Close()
+				})
+			}
+			done := make(chan error, 1)
+			go func() { done <- db.Query("CREATE KEYSPACE ks").Exec() }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(limit):
+				t.Fatal("still waiting for schema agreement")
+			}
+		})
+	}
+}
