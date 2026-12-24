@@ -240,8 +240,9 @@ func NewSession(cfg ClusterConfig) (*Session, error) {
 
 	// set the executor here in case the policy needs to execute queries in Init
 	s.executor = &queryExecutor{
-		pool:   s.pool,
-		policy: cfg.PoolConfig.HostSelectionPolicy,
+		pool:            s.pool,
+		policy:          cfg.PoolConfig.HostSelectionPolicy,
+		payloadListener: cfg.ResponsePayloadListener,
 	}
 
 	s.policy.Init(s)

@@ -94,6 +94,31 @@ type AggregateChangeListener interface {
 	OnAggregateDropped(event OnAggregateDroppedEvent)
 }
 
+// ResponsePayloadListener is notified of the custom payloads that servers add
+// to responses.
+type ResponsePayloadListener interface {
+	// OnResponsePayload is called for every attempt to execute a query or batch
+	// whose response has a custom payload, before the result is returned.
+	//
+	// Thread Safety: OnResponsePayload is called concurrently by the goroutines
+	// that execute the requests. It delays the request, so it should return
+	// quickly.
+	OnResponsePayload(event ResponsePayloadEvent)
+}
+
+// ResponsePayloadEvent is a response with a custom payload.
+type ResponsePayloadEvent struct {
+	// Host is the host that sent the response.
+	Host *HostInfo
+	// Keyspace and Table are those of the statement. Table is empty if the
+	// driver does not know it: for a query that it did not prepare, and for a
+	// batch that it did not route by token.
+	Keyspace string
+	Table    string
+	// Payload is the custom payload. It must not be modified.
+	Payload map[string][]byte
+}
+
 type OnKeyspaceCreatedEvent struct {
 	Keyspace *KeyspaceMetadata
 }
