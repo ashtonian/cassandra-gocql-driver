@@ -2232,7 +2232,7 @@ func TestSchemaAgreementWaitIsBounded(t *testing.T) {
 			if tt.closeOnSchema {
 				time.AfterFunc(50*time.Millisecond, func() {
 					pool, _ := db.pool.getPool(db.ring.allHosts()[0])
-					pool.Pick().Close()
+					pool.Pick(nil, nil).Close()
 				})
 			}
 			done := make(chan error, 1)
@@ -2362,7 +2362,7 @@ func TestAuthChallengeWithoutChallenger(t *testing.T) {
 	require.NoError(t, err)
 
 	session := &Session{cfg: *cluster, types: GlobalTypes, logger: nopLogger{}}
-	_, err = session.dial(ctx, host, cfg, connErrorHandlerFn(func(*Conn, error, bool) {}))
+	_, err = session.dial(ctx, host, cfg, connErrorHandlerFn(func(*Conn, error, bool) {}), nil)
 	require.ErrorContains(t, err, "doesn't answer")
 }
 

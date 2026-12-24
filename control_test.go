@@ -375,7 +375,7 @@ func TestControlConnClosedBeforeUse(t *testing.T) {
 
 	// a reconnect that was going on when the control connection was closed
 	host := db.ring.allHosts()[0]
-	conn, err := db.connect(ctx, host, control)
+	conn, err := db.connect(ctx, host, control, nil)
 	require.NoError(t, err)
 	require.ErrorIs(t, control.setupConn(conn, false), ErrSessionClosed)
 }
