@@ -503,6 +503,11 @@ func (s *startupCoordinator) startup(ctx context.Context, supported map[string][
 		}
 
 		if _, ok := m["COMPRESSION"]; !ok {
+			s.conn.logger.Warning("Node doesn't support the configured compression, the connection is not compressed.",
+				NewLogFieldString("compression", name),
+				NewLogFieldString("supported", strings.Join(comp, ", ")),
+				NewLogFieldIP("host_addr", s.conn.host.ConnectAddress()),
+				NewLogFieldString("host_id", s.conn.host.HostID()))
 			s.conn.compressor = nil
 		}
 	}

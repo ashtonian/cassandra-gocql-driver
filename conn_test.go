@@ -1147,6 +1147,46 @@ func NewSSLTestServer(t testing.TB, protocol uint8, ctx context.Context) *TestSe
 	return srv
 }
 
+func TestUnsupportedCompressionIsLogged(t *testing.T) {
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup:
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(1)
+				resp.writeString("COMPRESSION")
+				resp.writeStringList([]string{"lz4"})
+			default:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, context.Background())
+	defer srv.Stop()
+
+	logger := newTestLogger(LogLevelWarn)
+	cluster := testCluster(protoVersion4, srv.Address)
+	cluster.Compressor = unsupportedCompressor{}
+	cluster.Logger = logger
+	db, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Query("void").Exec())
+	require.Contains(t, logger.String(), "doesn't support the configured compression")
+}
+
+// unsupportedCompressor has a name that no server supports.
+type unsupportedCompressor struct {
+	Compressor
+}
+
+func (unsupportedCompressor) Name() string { return "none" }
+
 type TestServer struct {
 	Address          string
 	TimeoutOnStartup int32
