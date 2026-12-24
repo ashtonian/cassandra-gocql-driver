@@ -1728,6 +1728,66 @@ func TestConnProcessAllFramesInSingleSegment(t *testing.T) {
 	}
 }
 
+func TestObserveKeyspace(t *testing.T) {
+	for _, tt := range []struct {
+		proto       protoVersion
+		setKeyspace string
+		want        string
+	}{
+		{proto: protoVersion5, setKeyspace: "", want: ""},
+		{proto: protoVersion5, setKeyspace: "other", want: "other"},
+		{proto: protoVersion4, setKeyspace: "other", want: ""},
+	} {
+		t.Run(fmt.Sprintf("v%d %q", tt.proto, tt.setKeyspace), func(t *testing.T) {
+			srv := newTestServerOpts{
+				addr:     "127.0.0.1:0",
+				protocol: uint8(tt.proto),
+				customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+					switch req.header.op {
+					case opStartup:
+						resp.writeHeader(0, opReady, req.header.stream)
+					case opOptions:
+						resp.writeHeader(0, opSupported, req.header.stream)
+						resp.writeShort(0)
+					default:
+						resp.writeHeader(0, opResult, req.header.stream)
+						resp.writeInt(resultKindVoid)
+					}
+					return nil
+				},
+			}.newServer(t, context.Background())
+			defer srv.Stop()
+			db, err := newTestSession(tt.proto, srv.Address)
+			require.NoError(t, err)
+			defer db.Close()
+
+			query := db.Query("void")
+			batch := db.Batch(LoggedBatch).Query("void")
+			if tt.setKeyspace != "" {
+				query.SetKeyspace(tt.setKeyspace)
+				batch.SetKeyspace(tt.setKeyspace)
+			}
+
+			// before protocol 5 the driver may ignore or reject SetKeyspace
+			requireNoErrorV5 := func(err error) {
+				if tt.proto >= protoVersion5 {
+					require.NoError(t, err)
+				}
+			}
+
+			observed := "not called"
+			query.Observer(unitFuncQueryObserver(func(_ context.Context, o ObservedQuery) { observed = o.Keyspace }))
+			requireNoErrorV5(query.Exec())
+			require.Equal(t, tt.want, observed)
+
+			observed = "not called"
+			batch.Observer(unitFuncBatchObserver(func(_ context.Context, o ObservedBatch) { observed = o.Keyspace }))
+			requireNoErrorV5(batch.Exec())
+			require.Equal(t, tt.want, observed)
+		})
+	}
+}
+
 type unitFuncQueryObserver func(context.Context, ObservedQuery)
 
 func (f unitFuncQueryObserver) ObserveQuery(ctx context.Context, o ObservedQuery) { f(ctx, o) }
