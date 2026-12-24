@@ -117,3 +117,37 @@ func (p *preparedLRU) get(key string) (*inflightPrepare, bool) {
 
 	return ifp, true
 }
+
+// updateResultMetadata replaces the result metadata of the statement that is cached for key. It does nothing if the
+// statement isn't cached any more, or is being prepared again: the server reports the change again for the next
+// execution if the metadata of the new entry is outdated too.
+func (p *preparedLRU) updateResultMetadata(key string, meta resultMetadata) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	val, ok := p.lru.Get(key)
+	if !ok {
+		return
+	}
+	flight := val.(*inflightPrepare)
+	select {
+	case <-flight.done:
+	default:
+		return
+	}
+	if flight.err != nil {
+		return
+	}
+
+	updated := &inflightPrepare{
+		done: make(chan struct{}),
+		preparedStatment: &preparedStatment{
+			id:               flight.preparedStatment.id,
+			resultMetadataID: meta.newMetadataID,
+			request:          flight.preparedStatment.request,
+			response:         meta,
+		},
+	}
+	close(updated.done)
+	p.lru.Add(key, updated)
+}
