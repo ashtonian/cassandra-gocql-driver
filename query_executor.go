@@ -26,6 +26,7 @@ package gocql
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -307,12 +308,12 @@ func (q *queryExecutor) notifyPayload(request internalRequest, iter *Iter, host 
 	})
 }
 
-func (q *queryExecutor) speculate(ctx context.Context, qry internalRequest, sp SpeculativeExecutionPolicy,
+func (q *queryExecutor) speculate(ctx context.Context, qry internalRequest, attempts int, delay time.Duration,
 	hostIter NextHost, results chan *Iter) *Iter {
-	ticker := time.NewTicker(sp.Delay())
+	ticker := time.NewTicker(delay)
 	defer ticker.Stop()
 
-	for i := 0; i < sp.Attempts(); i++ {
+	for i := 0; i < attempts; i++ {
 		select {
 		case <-ticker.C:
 			go q.run(ctx, qry, hostIter, results)
@@ -357,6 +358,10 @@ func (q *queryExecutor) executeQuery(qry internalRequest) (*Iter, error) {
 	if qry.GetHostID() != "" || !qry.IsIdempotent() || sp.Attempts() == 0 {
 		return q.do(qry.Context(), qry, hostIter), nil
 	}
+	delay := sp.Delay()
+	if delay <= 0 {
+		return nil, fmt.Errorf("gocql: the delay of the speculative execution policy must be positive, got %v", delay)
+	}
 
 	// When speculative execution is enabled, we could be accessing the host iterator from multiple goroutines below.
 	// To ensure we don't call it concurrently, we wrap the returned NextHost function here to synchronize access to it.
@@ -379,7 +384,7 @@ func (q *queryExecutor) executeQuery(qry internalRequest) (*Iter, error) {
 	// The speculative executions are launched _in addition_ to the main
 	// execution, on a timer. So Speculation{2} would make 3 executions running
 	// in total.
-	if iter := q.speculate(ctx, qry, sp, hostIter, results); iter != nil {
+	if iter := q.speculate(ctx, qry, sp.Attempts(), delay, hostIter, results); iter != nil {
 		return iter, nil
 	}
 

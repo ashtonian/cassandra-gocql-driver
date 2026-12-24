@@ -1236,7 +1236,9 @@ func (e *ExponentialReconnectionPolicy) GetMaxRetries() int {
 // SpeculativeExecutionPolicy defines the interface for speculative execution policies.
 // These policies determine when and how many speculative queries to execute.
 type SpeculativeExecutionPolicy interface {
+	// Attempts returns how many executions can be started in addition to the first one.
 	Attempts() int
+	// Delay returns the time to wait before each additional execution. It must be positive if Attempts isn't 0.
 	Delay() time.Duration
 }
 
