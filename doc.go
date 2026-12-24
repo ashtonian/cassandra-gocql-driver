@@ -300,6 +300,18 @@
 //			AllowedAuthenticators: []string{"org.apache.cassandra.auth.PasswordAuthenticator"},
 //	 }
 //
+// # Startup options
+//
+// [ClusterConfig.StartupOptions] adds options to the STARTUP message that opens every connection. Servers use them to
+// tell clients apart, or to enable features of a connection:
+//
+//	 cluster.StartupOptions = func(host *gocql.HostInfo, supported map[string][]string) map[string]string {
+//			return map[string]string{
+//				"APPLICATION_NAME":    "billing",
+//				"APPLICATION_VERSION": "1.4.0",
+//			}
+//	 }
+//
 // # Transport layer security
 //
 // It is possible to secure traffic between the client and server with TLS.
