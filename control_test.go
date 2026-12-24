@@ -28,8 +28,15 @@
 package gocql
 
 import (
+	"context"
+	"errors"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestHostInfo_Lookup(t *testing.T) {
@@ -56,4 +63,100 @@ func TestHostInfo_Lookup(t *testing.T) {
 			t.Errorf("expected ip %v got %v for addr %q", test.ip, host.ConnectAddress(), test.addr)
 		}
 	}
+}
+
+// newControlTestServer starts a single node that a control connection can be set
+// up with.
+func newControlTestServer(t *testing.T, ctx context.Context) *TestServer {
+	hostID := MustRandomUUID()
+	return newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: protoVersion4,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup, opRegister:
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(0)
+			case opQuery:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindRows)
+				resp.writeInt(int32(flagGlobalTableSpec))
+				resp.writeInt(2) // columns
+				resp.writeString("system")
+				resp.writeString("local")
+				resp.writeString("host_id")
+				resp.writeShort(uint16(TypeUUID))
+				resp.writeString("rack")
+				resp.writeShort(uint16(TypeVarchar))
+				if strings.Contains(string(req.buf), "system.local") {
+					resp.writeInt(1) // rows
+					resp.writeBytes(hostID.Bytes())
+					resp.writeBytes([]byte("rack1"))
+				} else {
+					resp.writeInt(0)
+				}
+			}
+			return nil
+		},
+	}.newServer(t, ctx)
+}
+
+// writeErrorConn is a connection whose writes can be made to fail.
+type writeErrorConn struct {
+	net.Conn
+	fail atomic.Bool
+}
+
+func (c *writeErrorConn) Write(b []byte) (int, error) {
+	if c.fail.Load() {
+		return 0, errors.New("write failed")
+	}
+	return c.Conn.Write(b)
+}
+
+type writeErrorDialer struct {
+	net.Dialer
+}
+
+func (d *writeErrorDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &writeErrorConn{Conn: conn}, nil
+}
+
+func TestControlConnWriteErrorDuringRingRefresh(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := newControlTestServer(t, ctx)
+	defer srv.Stop()
+
+	cluster := NewCluster(srv.Address)
+	cluster.ProtoVersion = protoVersion4
+	cluster.Metadata.CacheMode = Disabled
+	cluster.Dialer = &writeErrorDialer{}
+	db, err := cluster.CreateSession()
+	require.NoError(t, err)
+
+	refresh := func() error {
+		err := errors.New("ring refresh didn't return")
+		done := make(chan error, 1)
+		go func() { done <- db.refreshRing() }()
+		select {
+		case err = <-done:
+		case <-time.After(3 * time.Second):
+		}
+		return err
+	}
+
+	broken := db.control.getConn()
+	broken.conn.r.(*connReader).conn.(*writeErrorConn).fail.Store(true)
+	require.ErrorContains(t, refresh(), "write failed")
+
+	require.Eventually(t, func() bool { return db.control.getConn() != broken }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, refresh())
+	db.Close()
 }
