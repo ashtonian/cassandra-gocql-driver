@@ -735,10 +735,17 @@ func (c *Conn) recv(ctx context.Context, startupCompleted bool) error {
 		return c.recvSegment(ctx)
 	}
 
-	return c.processFrame(ctx, c.r)
+	return c.processFrame(ctx, c.r, nil)
 }
 
-func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
+// readTimes are the times at which a read from the network was started and finished.
+type readTimes struct {
+	start, end time.Time
+}
+
+// processFrame reads a frame from r and passes it to the call that waits for it. If r has data that was already read
+// from the network, headerRead has the times of the read that got the header.
+func (c *Conn) processFrame(ctx context.Context, r io.Reader, headerRead *readTimes) error {
 	// not safe for concurrent reads
 
 	// read a full header, ignore timeouts, as this is being ran in a loop
@@ -754,6 +761,9 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	headEndTime := time.Now()
 	if err != nil {
 		return err
+	}
+	if headerRead != nil {
+		headStartTime, headEndTime = headerRead.start, headerRead.end
 	}
 
 	// Set timeout back for reading frame body
@@ -869,12 +879,14 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 		c.r.SetTimeout(0)
 	}
 
+	segmentRead := &readTimes{start: time.Now()}
 	// Read frame based on compression
 	if c.compressor != nil {
 		frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
 	} else {
 		frame, isSelfContained, err = readUncompressedSegment(c.r)
 	}
+	segmentRead.end = time.Now()
 
 	// Restore timeout for subsequent segment reads in multi-segment frames
 	if readTimeout > 0 {
@@ -886,7 +898,7 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 	}
 
 	if isSelfContained {
-		return c.processAllFramesInSegment(ctx, bytes.NewReader(frame))
+		return c.processAllFramesInSegment(ctx, bytes.NewReader(frame), segmentRead)
 	}
 
 	head, err := readHeader(bytes.NewReader(frame), c.headerBuf[:])
@@ -905,7 +917,7 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 		return err
 	}
 
-	return c.processFrame(ctx, buf)
+	return c.processFrame(ctx, buf, segmentRead)
 }
 
 // recvPartialFrames reads proto v5 segments from Conn.r and writes decoded partial frames to dst.
@@ -946,10 +958,10 @@ func (c *Conn) recvPartialFrames(dst *bytes.Buffer, bytesToRead int) error {
 	return nil
 }
 
-func (c *Conn) processAllFramesInSegment(ctx context.Context, r *bytes.Reader) error {
+func (c *Conn) processAllFramesInSegment(ctx context.Context, r *bytes.Reader, segmentRead *readTimes) error {
 	var err error
 	for r.Len() > 0 && err == nil {
-		err = c.processFrame(ctx, r)
+		err = c.processFrame(ctx, r, segmentRead)
 	}
 
 	return err
