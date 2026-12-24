@@ -2627,7 +2627,7 @@ func TestConnRecvSegment(t *testing.T) {
 			{largeFrame[2*maxSegmentPayloadSize:], false},
 		}, large, ""},
 		{"split header", []segment{{small[:1], false}, {small[1:6], false}, {small[6:], false}}, []byte("body"), ""},
-		{"negative length", []segment{{response([]byte("body"), -100), false}}, nil, "4 bytes are left"},
+		{"negative length", []segment{{response([]byte("body"), -100), false}}, nil, "less than 0: -100"},
 		{"empty segment", []segment{{small[:11], false}, {nil, false}}, nil, "empty segment"},
 		{"self-contained segment in a split frame", []segment{{small[:11], false}, {small[11:], true}}, nil, "self-contained"},
 		{"more data than the length", []segment{{small[:11], false}, {[]byte("dy, and more"), false}}, nil, "10 bytes are left"},
