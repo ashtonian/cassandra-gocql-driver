@@ -477,6 +477,26 @@ func TokenAwareHostPolicy(fallback HostSelectionPolicy, opts ...func(*tokenAware
 	return p
 }
 
+// ReplicaLocator knows the replicas of partitions that do not follow from the
+// tokens of the hosts and the replication strategy of the keyspace, because the
+// server assigns the partitions of a table to hosts in another way.
+//
+// TokenAwareHostPolicy asks it first, and uses the token ring for everything
+// that it does not know. The rest of the policy stays the same: it prefers local
+// replicas, skips hosts that are down, shuffles the replicas if it is configured
+// to, and tries the hosts of its fallback policy last.
+type ReplicaLocator interface {
+	// LocateReplicas returns the IDs of the hosts that store the partitions with
+	// token in a table, in the order of preference, or nil if it does not know
+	// them. The policy does not modify the slice, and ignores hosts that are not
+	// in the cluster.
+	//
+	// LocateReplicas is called concurrently, for each query and batch whose
+	// token and table the driver knows, if the cluster uses the
+	// Murmur3Partitioner. It must return quickly and without blocking.
+	LocateReplicas(keyspace, table string, token int64) []UUID
+}
+
 // clusterMeta holds metadata about cluster topology.
 // It is used inside atomic.Value and shallow copies are used when replacing it,
 // so fields should not be modified in-place. Instead, to modify a field a copy of the field should be made
@@ -485,6 +505,8 @@ type clusterMeta struct {
 	// replicas is map[strategyKey]map[token]hosts
 	replicas  map[string]tokenRingReplicas
 	tokenRing *tokenRing
+	// hostsByID holds the hosts by their ID, if there is a ReplicaLocator.
+	hostsByID map[UUID]*HostInfo
 }
 
 type tokenAwareHostPolicy struct {
@@ -492,6 +514,7 @@ type tokenAwareHostPolicy struct {
 	getKeyspaceMetadata func(keyspace string) (*KeyspaceMetadata, error)
 	getKeyspaceName     func() string
 	getSchemaMeta       func() *schemaMeta
+	replicaLocator      ReplicaLocator
 
 	shuffleReplicas          bool
 	nonLocalReplicasFallback bool
@@ -518,6 +541,7 @@ func (t *tokenAwareHostPolicy) Init(s *Session) {
 	t.getKeyspaceMetadata = s.KeyspaceMetadata
 	t.getKeyspaceName = func() string { return s.cfg.Keyspace }
 	t.getSchemaMeta = s.schemaDescriber.getSchemaMetaForRead
+	t.replicaLocator = s.cfg.PoolConfig.ReplicaLocator
 	t.logger = s.logger
 	if !t.shuffleDecisionExplicit {
 		t.logger.Warning("By default, token aware policy doesn't shuffle the replicas which isn't recommended. If this is intentional, use the DoNotShuffleReplicas option to make this warning go away (e.g. TokenAwareHostPolicy(fallbackpolicy, DoNotShuffleReplicas))")
@@ -611,6 +635,7 @@ func (t *tokenAwareHostPolicy) AddHost(host *HostInfo) {
 	t.mu.Lock()
 	if t.hosts.add(host) {
 		meta := t.getMetadataForUpdate()
+		t.updateHostsByID(meta)
 		meta.resetTokenRing(t.partitioner, t.hosts.get(), t.logger)
 		if t.getSchemaMeta != nil {
 			t.updateAllReplicas(meta, t.getSchemaMeta())
@@ -630,6 +655,7 @@ func (t *tokenAwareHostPolicy) AddHosts(hosts []*HostInfo) {
 	}
 
 	meta := t.getMetadataForUpdate()
+	t.updateHostsByID(meta)
 	meta.resetTokenRing(t.partitioner, t.hosts.get(), t.logger)
 	if t.getSchemaMeta != nil {
 		t.updateAllReplicas(meta, t.getSchemaMeta())
@@ -647,6 +673,7 @@ func (t *tokenAwareHostPolicy) RemoveHost(host *HostInfo) {
 	t.mu.Lock()
 	if t.hosts.remove(host.ConnectAddress()) {
 		meta := t.getMetadataForUpdate()
+		t.updateHostsByID(meta)
 		meta.resetTokenRing(t.partitioner, t.hosts.get(), t.logger)
 		if t.getSchemaMeta != nil {
 			t.updateAllReplicas(meta, t.getSchemaMeta())
@@ -706,6 +733,71 @@ func (m *clusterMeta) resetTokenRing(partitioner string, hosts []*HostInfo, logg
 	m.tokenRing = tokenRing
 }
 
+// updateHostsByID replaces the hostsByID of meta with the current hosts.
+// It must be called with t.mu locked.
+func (t *tokenAwareHostPolicy) updateHostsByID(meta *clusterMeta) {
+	if t.replicaLocator == nil {
+		return
+	}
+	hosts := t.hosts.get()
+	meta.hostsByID = make(map[UUID]*HostInfo, len(hosts))
+	for _, host := range hosts {
+		id, err := ParseUUID(host.HostID())
+		if err != nil {
+			// only a contact point whose metadata was not read has no ID
+			continue
+		}
+		meta.hostsByID[id] = host
+	}
+}
+
+// locatedReplicas returns the replicas that the ReplicaLocator knows for the
+// token of qry.
+func (t *tokenAwareHostPolicy) locatedReplicas(meta *clusterMeta, qry ExecutableStatement, token token) []*HostInfo {
+	if t.replicaLocator == nil {
+		return nil
+	}
+	murmur3, ok := token.(murmur3Token)
+	if !ok {
+		return nil
+	}
+	table := qry.Table()
+	if table == "" {
+		return nil
+	}
+	ids := t.replicaLocator.LocateReplicas(qry.Keyspace(), table, int64(murmur3))
+	if len(ids) == 0 {
+		return nil
+	}
+	replicas := make([]*HostInfo, 0, len(ids))
+	for _, id := range ids {
+		host, known := meta.hostsByID[id]
+		if known {
+			replicas = append(replicas, host)
+		}
+	}
+	return replicas
+}
+
+// ringReplicas returns the replicas of the token of qry by the token ring and
+// the replication strategy of its keyspace, or only the owner of the token if
+// the strategy is not known.
+func (t *tokenAwareHostPolicy) ringReplicas(meta *clusterMeta, qry ExecutableStatement, token token) []*HostInfo {
+	if t.getSchemaMeta != nil {
+		if ksMeta, ok := t.getSchemaMeta().keyspaceMeta[qry.Keyspace()]; ok {
+			strategy := ksMeta.placementStrategy
+			if strategy != nil {
+				ht := meta.replicas[strategy.strategyKey()].replicasFor(token)
+				if ht != nil {
+					return ht.hosts
+				}
+			}
+		}
+	}
+	host, _ := meta.tokenRing.GetHostForToken(token)
+	return []*HostInfo{host}
+}
+
 func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	if qry == nil {
 		return t.fallback.Pick(qry)
@@ -724,25 +816,12 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	}
 
 	token := meta.tokenRing.partitioner.Hash(routingKey)
-	var ht *hostTokens
-	if t.getSchemaMeta != nil {
-		if ksMeta, ok := t.getSchemaMeta().keyspaceMeta[qry.Keyspace()]; ok {
-			strategy := ksMeta.placementStrategy
-			if strategy != nil {
-				ht = meta.replicas[strategy.strategyKey()].replicasFor(token)
-			}
-		}
+	replicas := t.locatedReplicas(meta, qry, token)
+	if len(replicas) == 0 {
+		replicas = t.ringReplicas(meta, qry, token)
 	}
-
-	var replicas []*HostInfo
-	if ht == nil {
-		host, _ := meta.tokenRing.GetHostForToken(token)
-		replicas = []*HostInfo{host}
-	} else {
-		replicas = ht.hosts
-		if t.shuffleReplicas {
-			replicas = shuffleHosts(replicas)
-		}
+	if t.shuffleReplicas && len(replicas) > 1 {
+		replicas = shuffleHosts(replicas)
 	}
 
 	it := &tokenAwareHostIter{

@@ -94,6 +94,23 @@ func BenchmarkTokenAwareHostPolicyPick(b *testing.B) {
 		}
 	})
 
+	b.Run("first located", func(b *testing.B) {
+		policy, qry := newBenchTokenAwarePolicy(b)
+		replicas := []UUID{{15: 1}, {15: 2}, {15: 3}}
+		policy.(*tokenAwareHostPolicy).replicaLocator = &fixedLocator{replicas}
+		for i, id := range replicas {
+			policy.AddHost(&HostInfo{hostId: id.String(), connectAddress: net.IPv4(10, 0, 1, byte(i)), dataCenter: "local"})
+		}
+		qry.routingInfo.table = "tbl"
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if policy.Pick(qry)() == nil {
+				b.Fatal("no host picked")
+			}
+		}
+	})
+
 	b.Run("all", func(b *testing.B) {
 		policy, qry := newBenchTokenAwarePolicy(b, NonLocalReplicasFallback())
 		b.ReportAllocs()
@@ -110,3 +127,9 @@ func BenchmarkTokenAwareHostPolicyPick(b *testing.B) {
 		}
 	})
 }
+
+type fixedLocator struct {
+	replicas []UUID
+}
+
+func (l *fixedLocator) LocateReplicas(string, string, int64) []UUID { return l.replicas }

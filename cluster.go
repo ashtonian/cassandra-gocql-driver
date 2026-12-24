@@ -45,6 +45,10 @@ type PoolConfig struct {
 	// It is not supported to use a single ConnSelectionPolicy in multiple
 	// sessions.
 	ConnSelectionPolicy ConnSelectionPolicy
+
+	// ReplicaLocator tells TokenAwareHostPolicy the replicas of tables that the
+	// server does not place by the token ring (default: none).
+	ReplicaLocator ReplicaLocator
 }
 
 // MetadataCacheMode controls how the driver reads and caches schema metadata from Cassandra system tables.

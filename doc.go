@@ -372,6 +372,10 @@
 //
 //	session.Query("select value from mytable where pk1 = ? AND pk2 = ?", "abc", "def")
 //
+// The driver derives the replicas of a partition from the tokens of the nodes and the replication of the keyspace. For
+// servers that place the partitions of some tables in another way, set PoolConfig.ReplicaLocator to a [ReplicaLocator]
+// that knows where they are.
+//
 // # Rack-level awareness
 //
 // The DCAwareRoundRobinPolicy can be replaced with [RackAwareRoundRobinPolicy], which takes two parameters, datacenter and rack.

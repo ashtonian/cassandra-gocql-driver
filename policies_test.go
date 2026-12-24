@@ -34,11 +34,13 @@ package gocql
 import (
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -1191,4 +1193,130 @@ func TestHostPolicy_TokenAware_SelectedHostsCarryRoutingToken(t *testing.T) {
 			}
 		})
 	}
+}
+
+type locatorCall struct {
+	keyspace, table string
+	token           int64
+}
+
+// testLocator returns the replicas it was given for ks.tbl.
+type testLocator struct {
+	replicas []UUID
+	calls    []locatorCall
+}
+
+func (l *testLocator) LocateReplicas(keyspace, table string, token int64) []UUID {
+	l.calls = append(l.calls, locatorCall{keyspace, table, token})
+	if keyspace != "ks" || table != "tbl" {
+		return nil
+	}
+	return l.replicas
+}
+
+func TestHostPolicy_TokenAware_ReplicaLocator(t *testing.T) {
+	hostID := func(i int) UUID { return UUID{15: byte(i)} }
+	newHost := func(i int, dc string) *HostInfo {
+		return &HostInfo{
+			hostId:         hostID(i).String(),
+			connectAddress: net.IPv4(10, 0, 0, byte(i)),
+			tokens:         []string{strconv.Itoa(i)},
+			dataCenter:     dc,
+		}
+	}
+	// The token of the routing key is above all tokens of the ring, so host 1
+	// is the owner by the ring.
+	routingKey := []byte("routing-key")
+	token := int64(murmur3Partitioner{}.Hash(routingKey).(murmur3Token))
+	require.Greater(t, token, int64(6))
+
+	for _, tt := range []struct {
+		name     string
+		replicas []UUID
+		table    string
+		opts     []func(*tokenAwareHostPolicy)
+		change   func(policy HostSelectionPolicy, hosts []*HostInfo)
+		want     []int
+	}{
+		{name: "in the order of the locator", replicas: []UUID{hostID(3), hostID(2)}, table: "tbl", want: []int{3, 2}},
+		{name: "local first", replicas: []UUID{hostID(5), hostID(3)}, table: "tbl",
+			opts: []func(*tokenAwareHostPolicy){NonLocalReplicasFallback()}, want: []int{3, 5}},
+		{name: "not known", table: "tbl", want: []int{1}},
+		{name: "another table", replicas: []UUID{hostID(3)}, table: "other", want: []int{1}},
+		{name: "table not known", replicas: []UUID{hostID(3)}, want: []int{1}},
+		{name: "one host not in the cluster", replicas: []UUID{hostID(9), hostID(2)}, table: "tbl", want: []int{2}},
+		{name: "no host in the cluster", replicas: []UUID{hostID(9)}, table: "tbl", want: []int{1}},
+		{name: "host down", replicas: []UUID{hostID(3), hostID(2)}, table: "tbl", want: []int{2},
+			change: func(_ HostSelectionPolicy, hosts []*HostInfo) { hosts[2].setState(NodeDown) }},
+		{name: "host removed", replicas: []UUID{hostID(3), hostID(2)}, table: "tbl", want: []int{2},
+			change: func(policy HostSelectionPolicy, hosts []*HostInfo) { policy.RemoveHost(hosts[2]) }},
+		{name: "host added", replicas: []UUID{hostID(7)}, table: "tbl", want: []int{7},
+			change: func(policy HostSelectionPolicy, _ []*HostInfo) { policy.AddHost(newHost(7, "local")) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			locator := &testLocator{replicas: tt.replicas}
+			policy := TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local"), tt.opts...)
+			session := &Session{logger: nopLoggerSingleton, schemaDescriber: &schemaDescriber{}}
+			session.schemaDescriber.schemaMeta.Store(&schemaMeta{})
+			session.cfg.PoolConfig.ReplicaLocator = locator
+			policy.Init(session)
+			policy.SetPartitioner("Murmur3Partitioner")
+
+			var hosts []*HostInfo
+			for i := 1; i <= 6; i++ {
+				dc := "local"
+				if i > 4 {
+					dc = "remote"
+				}
+				hosts = append(hosts, newHost(i, dc))
+			}
+			policy.(*tokenAwareHostPolicy).AddHosts(hosts)
+			if tt.change != nil {
+				tt.change(policy, hosts)
+			}
+
+			query := newInternalQuery(new(Query).RoutingKey(routingKey), nil)
+			query.routingInfo.keyspace = "ks"
+			query.routingInfo.table = tt.table
+			next := policy.Pick(query)
+			for _, want := range tt.want {
+				selected := next()
+				require.NotNil(t, selected)
+				require.Equal(t, hostID(want).String(), selected.Info().HostID())
+				selectedToken, ok := newConnRequest(selected, query).Murmur3Token()
+				require.True(t, ok)
+				require.Equal(t, token, selectedToken)
+			}
+			// then the hosts of the fallback policy, which have no token
+			_, ok := newConnRequest(next(), query).Murmur3Token()
+			require.False(t, ok)
+
+			if tt.table == "" {
+				require.Empty(t, locator.calls)
+			} else {
+				require.Equal(t, []locatorCall{{"ks", tt.table, token}}, locator.calls)
+			}
+		})
+	}
+}
+
+// TestHostPolicy_TokenAware_ReplicaLocatorShuffle checks that shuffling does
+// not change the slice of the locator.
+func TestHostPolicy_TokenAware_ReplicaLocatorShuffle(t *testing.T) {
+	policy, query := newBenchTokenAwarePolicy(t, ShuffleReplicas())
+	want := []UUID{{15: 1}, {15: 2}, {15: 3}}
+	locator := &testLocator{replicas: append([]UUID(nil), want...)}
+	policy.(*tokenAwareHostPolicy).replicaLocator = locator
+	for i := range want {
+		policy.AddHost(&HostInfo{hostId: want[i].String(), connectAddress: net.IPv4(10, 0, 1, byte(i)), dataCenter: "local"})
+	}
+	query.qryOpts.getKeyspace = func() string { return "ks" }
+	query.routingInfo.table = "tbl"
+
+	first := map[string]bool{}
+	for i := 0; i < 200; i++ {
+		first[policy.Pick(query)().Info().HostID()] = true
+	}
+	require.Len(t, first, len(want))
+	require.Equal(t, want, locator.replicas)
 }
