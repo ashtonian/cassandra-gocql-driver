@@ -109,6 +109,9 @@ func Unmarshal(info TypeInfo, data []byte, value interface{}) error {
 	// into maps/slices
 	valueRef := reflect.ValueOf(value)
 	if valueRef.Kind() == reflect.Ptr {
+		if valueRef.IsNil() {
+			return unmarshalErrorf("can not unmarshal into nil %T", value)
+		}
 		// handle pointers and nil data
 		valueElemRef := valueRef.Elem()
 		switch valueElemRef.Kind() {
@@ -140,14 +143,13 @@ func Unmarshal(info TypeInfo, data []byte, value interface{}) error {
 		case reflect.Interface:
 			// set to zero value of the the empty interface value
 			if valueElemRef.NumMethod() == 0 && data == nil {
+				if valueElemRef.IsNil() {
+					return nil
+				}
 				// once we have a reflect.Type of interface{} we lose the underlying type
 				// inside the interface, so we need to call Elem() on the value itself
-				// first before calling Type() but first we make sure that it's not
-				// an empty interface
-				if valueElemRef.IsValid() {
-					valueElemRef = valueElemRef.Elem()
-				}
-				valueRef.Elem().Set(reflect.Zero(valueElemRef.Type()))
+				// first before calling Type()
+				valueElemRef.Set(reflect.Zero(valueElemRef.Elem().Type()))
 				return nil
 			}
 			if valueElemRef.IsValid() && valueElemRef.Elem().Kind() == reflect.Ptr {

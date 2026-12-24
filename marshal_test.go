@@ -3346,3 +3346,41 @@ func TestUnmarshalUDTUnexportedField(t *testing.T) {
 	require.Zero(t, dest.tagged)
 	require.Equal(t, 3, dest.C)
 }
+
+func TestUnmarshalNullIntoInterface(t *testing.T) {
+	textTuple := TupleTypeInfo{Elems: []TypeInfo{varcharLikeTypeInfo{typ: TypeVarchar}, intTypeInfo{}}}
+	// a tuple of a null text and the int 7
+	tupleData := []byte("\xff\xff\xff\xff\x00\x00\x00\x04\x00\x00\x00\x07")
+	listData := append([]byte("\x00\x00\x00\x01\x00\x00\x00\x0c"), tupleData...)
+
+	tests := []struct {
+		name string
+		info TypeInfo
+		data []byte
+		dest interface{}
+		want interface{}
+	}{
+		{"nil interface", intTypeInfo{}, nil, new(interface{}), nil},
+		{"typed interface", intTypeInfo{}, nil, func() *interface{} { var v interface{} = 5; return &v }(), 0},
+		{"tuple element", textTuple, tupleData, new(interface{}), []interface{}{nil, 7}},
+		{"tuple element in a list", CollectionType{typ: TypeList, Elem: textTuple}, listData, new([][]interface{}), [][]interface{}{{nil, 7}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				require.NoError(t, Unmarshal(tt.info, tt.data, tt.dest))
+			})
+			require.Equal(t, tt.want, reflect.ValueOf(tt.dest).Elem().Interface())
+		})
+	}
+}
+
+func TestUnmarshalIntoNilPointer(t *testing.T) {
+	for _, data := range [][]byte{nil, []byte("\x00\x00\x00\x07")} {
+		for _, dest := range []interface{}{(*int)(nil), (*string)(nil), (*interface{})(nil), (**int)(nil)} {
+			require.NotPanics(t, func() {
+				require.Error(t, Unmarshal(intTypeInfo{}, data, dest), "%T", dest)
+			}, "%T", dest)
+		}
+	}
+}
