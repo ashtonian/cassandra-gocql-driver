@@ -3384,3 +3384,47 @@ func TestUnmarshalIntoNilPointer(t *testing.T) {
 		}
 	}
 }
+
+func TestVarintUnsigned(t *testing.T) {
+	type named uint64
+
+	for _, n := range []uint64{0, 1, 127, 128, 255, 256, math.MaxInt64, math.MaxInt64 + 1, math.MaxUint64} {
+		want := encBigInt2C(new(big.Int).SetUint64(n))
+		values := []interface{}{n, named(n)}
+		if uint64(uint(n)) == n { // not on 32-bit platforms
+			values = append(values, uint(n))
+		}
+		for _, value := range values {
+			data, err := Marshal(varintTypeInfo{}, value)
+			require.NoError(t, err, "%T(%d)", value, n)
+			require.Equal(t, want, data, "%T(%d)", value, n)
+
+			dest := reflect.New(reflect.TypeOf(value))
+			require.NoError(t, Unmarshal(varintTypeInfo{}, data, dest.Interface()), "%T(%d)", value, n)
+			require.Equal(t, value, dest.Elem().Interface())
+		}
+	}
+}
+
+func TestUnmarshalVarintUnsignedOutOfRange(t *testing.T) {
+	type named uint64
+
+	tests := []struct {
+		value string
+		dests []interface{}
+	}{
+		{"-1", []interface{}{new(uint8), new(uint16), new(uint32), new(uint64), new(uint), new(named)}},
+		{"-9223372036854775808", []interface{}{new(uint8), new(uint16), new(uint32), new(uint64), new(uint), new(named)}},
+		{"18446744073709551616", []interface{}{new(uint8), new(uint16), new(uint32), new(uint64), new(uint), new(named)}},
+		{"256", []interface{}{new(uint8)}},
+		{"65536", []interface{}{new(uint8), new(uint16)}},
+		{"4294967296", []interface{}{new(uint8), new(uint16), new(uint32)}},
+	}
+	for _, tt := range tests {
+		n, _ := new(big.Int).SetString(tt.value, 10)
+		data := encBigInt2C(n)
+		for _, dest := range tt.dests {
+			require.Error(t, Unmarshal(varintTypeInfo{}, data, dest), "%s into %T", tt.value, dest)
+		}
+	}
+}
