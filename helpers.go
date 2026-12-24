@@ -198,7 +198,8 @@ func (iter *Iter) SliceMap() ([]map[string]interface{}, error) {
 //		fmt.Printf("First: %s Age: %d Address: %q\n", fullName.FirstName, age, address)
 //	}
 func (iter *Iter) MapScan(m map[string]interface{}) bool {
-	if iter.err != nil {
+	// the columns of the next page can differ if the table was altered
+	if !iter.nextRowPage() {
 		return false
 	}
 

@@ -378,3 +378,63 @@ func TestStringsSlicesEqual(t *testing.T) {
 		})
 	}
 }
+
+// newPagedTestIter returns an Iter over pages of one row each. The rows have the
+// columns named by the page, with their names as values.
+func newPagedTestIter(pages ...[]string) *Iter {
+	var iter *Iter
+	for i := len(pages) - 1; i >= 0; i-- {
+		page := &Iter{framer: newFramer(nil, protoVersion4, GlobalTypes)}
+		if len(pages[i]) > 0 {
+			page.numRows = 1
+		}
+		for _, name := range pages[i] {
+			page.framer.writeBytes([]byte(name))
+			page.meta.columns = append(page.meta.columns, ColumnInfo{Name: name, TypeInfo: varcharLikeTypeInfo{typ: TypeVarchar}})
+		}
+		page.meta.actualColCount = len(pages[i])
+		if iter != nil {
+			next := &nextIter{pos: 1, next: iter}
+			next.oncea.Do(func() {})
+			next.once.Do(func() {})
+			page.next = next
+		}
+		iter = page
+	}
+	return iter
+}
+
+func TestIterColumnsChangeBetweenPages(t *testing.T) {
+	want := []map[string]interface{}{
+		{"a": "a"},
+		{"b": "b", "c": "c"},
+		{"d": "d"},
+		{"e": "e"},
+	}
+	// one page is empty
+	pages := [][]string{{"a"}, {"b", "c"}, {}, {"d"}, {"e"}}
+
+	t.Run("SliceMap", func(t *testing.T) {
+		rows, err := newPagedTestIter(pages...).SliceMap()
+		require.NoError(t, err)
+		require.Equal(t, want, rows)
+	})
+
+	t.Run("Scanner", func(t *testing.T) {
+		scanner := newPagedTestIter(pages...).Scanner()
+		for _, row := range want {
+			require.True(t, scanner.Next())
+			dest := make([]interface{}, len(row))
+			for i := range dest {
+				dest[i] = new(string)
+			}
+			require.NotPanics(t, func() {
+				require.NoError(t, scanner.Scan(dest...))
+			})
+			for _, d := range dest {
+				require.Contains(t, row, *d.(*string))
+			}
+		}
+		require.False(t, scanner.Next())
+	})
+}

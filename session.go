@@ -1752,6 +1752,10 @@ func (is *iterScanner) Next() bool {
 		return false
 	}
 
+	// a page can have other columns than the one before if the table was altered
+	if n := len(iter.meta.columns); n != len(is.cols) {
+		is.cols = make([][]byte, n)
+	}
 	for i := 0; i < len(is.cols); i++ {
 		col, err := iter.readColumn()
 		if err != nil {
@@ -1841,6 +1845,18 @@ func (iter *Iter) readColumn() ([]byte, error) {
 	return iter.framer.readBytes()
 }
 
+// nextRowPage fetches pages until iter is at one with a row left, so that the
+// metadata of iter describes the next row. It returns false if there is none.
+func (iter *Iter) nextRowPage() bool {
+	for iter.err == nil && iter.pos >= iter.numRows {
+		if iter.next == nil {
+			return false
+		}
+		*iter = *iter.next.fetch()
+	}
+	return iter.err == nil
+}
+
 // Scan consumes the next row of the iterator and copies the columns of the
 // current row into the values pointed at by dest. Use nil as a dest value
 // to skip the corresponding column. Scan might send additional queries
@@ -1916,11 +1932,7 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 		return false
 	}
 
-	if iter.pos >= iter.numRows {
-		if iter.next != nil {
-			*iter = *iter.next.fetch()
-			return iter.Scan(dest...)
-		}
+	if !iter.nextRowPage() {
 		return false
 	}
 
