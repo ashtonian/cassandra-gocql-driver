@@ -3184,3 +3184,25 @@ func TestUnmarshalDurationIntoTimeDuration(t *testing.T) {
 		require.Error(t, Unmarshal(durationTypeInfo{}, data, &got), "%+v", d)
 	}
 }
+
+func TestUnmarshalEmptyBytes(t *testing.T) {
+	for _, typ := range []Type{TypeBlob, TypeText, TypeVarchar, TypeAscii} {
+		t.Run(varcharLikeTypeInfo{typ: typ}.typeString(), func(t *testing.T) {
+			info := varcharLikeTypeInfo{typ: typ}
+
+			var b []byte
+			require.NoError(t, Unmarshal(info, []byte{}, &b))
+			require.NotNil(t, b, "an empty value was read as null")
+			require.Empty(t, b)
+
+			require.NoError(t, Unmarshal(info, nil, &b))
+			require.Nil(t, b)
+
+			b = make([]byte, 3, 8)
+			buf := b
+			require.NoError(t, Unmarshal(info, []byte("abcd"), &b))
+			require.Equal(t, []byte("abcd"), b)
+			require.Same(t, &buf[0], &b[0], "a buffer that is large enough is reused")
+		})
+	}
+}
