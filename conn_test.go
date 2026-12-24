@@ -1649,3 +1649,80 @@ func TestObserveQueryByteMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupOptions(t *testing.T) {
+	received := make(chan map[string]string, 1)
+	srv := newTestServerOpts{
+		addr:     "127.0.0.1:0",
+		protocol: defaultProto,
+		customRequestHandler: func(_ *TestServer, req, resp *framer) error {
+			switch req.header.op {
+			case opStartup:
+				options, err := readStringMap(req)
+				if err != nil {
+					return err
+				}
+				select {
+				case received <- options:
+				default:
+				}
+				resp.writeHeader(0, opReady, req.header.stream)
+			case opOptions:
+				resp.writeHeader(0, opSupported, req.header.stream)
+				resp.writeShort(1)
+				resp.writeString("EXTENSION")
+				resp.writeStringList([]string{"a", "b"})
+			default:
+				resp.writeHeader(0, opResult, req.header.stream)
+				resp.writeInt(resultKindVoid)
+			}
+			return nil
+		},
+	}.newServer(t, context.Background())
+	defer srv.Stop()
+
+	cluster := testCluster(defaultProto, srv.Address)
+	cluster.StartupOptions = func(host *HostInfo, supported map[string][]string) map[string]string {
+		return map[string]string{
+			"HOST":             host.ConnectAddress().String(),
+			"EXTENSION":        strings.Join(supported["EXTENSION"], ","),
+			"APPLICATION_NAME": "app",
+			"COMPRESSION":      "lz4",
+			"compression":      "lz4",
+			"CQL_VERSION":      "4.0.0",
+			"DRIVER_NAME":      "other",
+			"Driver_Version":   "0",
+		}
+	}
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer session.Close()
+
+	require.Equal(t, map[string]string{
+		"HOST":             "127.0.0.1",
+		"EXTENSION":        "a,b",
+		"APPLICATION_NAME": "app",
+		"CQL_VERSION":      cluster.CQLVersion,
+		"DRIVER_NAME":      driverName,
+		"DRIVER_VERSION":   driverVersion,
+	}, <-received)
+}
+
+func readStringMap(f *framer) (map[string]string, error) {
+	n, err := f.readShort()
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]string, n)
+	for i := 0; i < int(n); i++ {
+		name, err := f.readString()
+		if err != nil {
+			return nil, err
+		}
+		m[name], err = f.readString()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}

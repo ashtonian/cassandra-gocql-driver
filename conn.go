@@ -507,6 +507,8 @@ func (s *startupCoordinator) startup(ctx context.Context, supported map[string][
 		}
 	}
 
+	s.addConfiguredOptions(m, supported)
+
 	frame, err := s.write(ctx, &writeStartupFrame{opts: m}, startupCompleted)
 	if err != nil {
 		return err
@@ -525,6 +527,26 @@ func (s *startupCoordinator) startup(ctx context.Context, supported map[string][
 		return s.authenticateHandshake(ctx, v, startupCompleted)
 	default:
 		return NewErrProtocol("Unknown type of response to startup frame: %s", v)
+	}
+}
+
+// addConfiguredOptions adds the options of ClusterConfig.StartupOptions to
+// startupOptions, except for those the driver sets itself: with another
+// COMPRESSION, the driver could not read the server's responses.
+func (s *startupCoordinator) addConfiguredOptions(startupOptions map[string]string, supported map[string][]string) {
+	getOptions := s.conn.session.cfg.StartupOptions
+	if getOptions == nil {
+		return
+	}
+	for name, value := range getOptions(s.conn.host, supported) {
+		// Cassandra ignores the case of option names.
+		switch strings.ToUpper(name) {
+		case "CQL_VERSION", "COMPRESSION", "DRIVER_NAME", "DRIVER_VERSION":
+			s.conn.logger.Warning("Ignoring an option of ClusterConfig.StartupOptions that the driver sets itself.",
+				NewLogFieldString("option", name))
+		default:
+			startupOptions[name] = value
+		}
 	}
 }
 

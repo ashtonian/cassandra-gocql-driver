@@ -180,6 +180,22 @@ type ClusterConfig struct {
 	// Default: nil
 	AuthProvider func(h *HostInfo) (Authenticator, error)
 
+	// StartupOptions returns options to add to the STARTUP message of a new
+	// connection to host, such as APPLICATION_NAME to name the application to
+	// the server. supported holds the SUPPORTED options that the server sent on
+	// the connection, and must not be modified. The first connection to a
+	// contact point is made before the driver has read the host's metadata.
+	//
+	// Do not add options that change the format of requests or responses, which
+	// the driver could not encode or decode. CQL_VERSION, COMPRESSION,
+	// DRIVER_NAME and DRIVER_VERSION are ignored in upper and lower case,
+	// because the driver sets them itself.
+	//
+	// StartupOptions is called concurrently, and delays the connection until it
+	// returns.
+	// Default: nil
+	StartupOptions func(host *HostInfo, supported map[string][]string) map[string]string
+
 	// Default retry policy to use for queries.
 	// Default: no retries.
 	RetryPolicy RetryPolicy
