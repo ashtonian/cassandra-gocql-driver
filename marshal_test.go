@@ -3231,3 +3231,22 @@ func TestInetEmpty(t *testing.T) {
 		require.Nil(t, ip)
 	}
 }
+
+func TestMarshalTimeRange(t *testing.T) {
+	type nanos int64
+	const day = int64(24 * time.Hour)
+
+	for _, n := range []int64{0, 1, day - 1} {
+		for _, value := range []interface{}{n, time.Duration(n), nanos(n)} {
+			data, err := Marshal(timeTypeInfo{}, value)
+			require.NoError(t, err, "%T(%d)", value, n)
+			require.Equal(t, encBigInt(n), data, "%T(%d)", value, n)
+		}
+	}
+	for _, n := range []int64{-1, day, math.MinInt64, math.MaxInt64} {
+		for _, value := range []interface{}{n, time.Duration(n), nanos(n)} {
+			_, err := Marshal(timeTypeInfo{}, value)
+			require.Error(t, err, "%T(%d)", value, n)
+		}
+	}
+}

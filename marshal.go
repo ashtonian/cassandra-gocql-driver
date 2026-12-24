@@ -1453,15 +1453,25 @@ func (timeTypeInfo) Zero() interface{} {
 	return time.Duration(0)
 }
 
+// encTime encodes nanoseconds since midnight as a CQL time. The server stores
+// the 8 bytes without checking them, so a value outside of a day has to be
+// rejected here.
+func encTime(nanos int64) ([]byte, error) {
+	if nanos < 0 || nanos >= int64(24*time.Hour) {
+		return nil, marshalErrorf("can not marshal time: %d nanoseconds since midnight is out of range", nanos)
+	}
+	return encBigInt(nanos), nil
+}
+
 // Marshal marshals the value into a byte slice.
 func (timeTypeInfo) Marshal(value interface{}) ([]byte, error) {
 	switch v := value.(type) {
 	case unsetColumn:
 		return nil, nil
 	case int64:
-		return encBigInt(v), nil
+		return encTime(v)
 	case time.Duration:
-		return encBigInt(v.Nanoseconds()), nil
+		return encTime(v.Nanoseconds())
 	}
 
 	if value == nil {
@@ -1471,7 +1481,7 @@ func (timeTypeInfo) Marshal(value interface{}) ([]byte, error) {
 	rv := reflect.ValueOf(value)
 	switch rv.Type().Kind() {
 	case reflect.Int64:
-		return encBigInt(rv.Int()), nil
+		return encTime(rv.Int())
 	}
 	return nil, marshalErrorf("can not marshal %T into time. Accepted types: int64, time.Duration, UnsetValue.", value)
 }
