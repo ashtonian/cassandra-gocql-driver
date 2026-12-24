@@ -1654,54 +1654,38 @@ func (durationTypeInfo) Marshal(value interface{}) ([]byte, error) {
 	rv := reflect.ValueOf(value)
 	switch rv.Type().Kind() {
 	case reflect.Int64:
-		return encBigInt(rv.Int()), nil
+		return encVints(0, 0, rv.Int()), nil
 	}
 	return nil, marshalErrorf("can not marshal %T into duration. Accepted types: int64, time.Duration, string, Duration, UnsetValue.", value)
 }
 
 // Unmarshal unmarshals the byte slice into the value.
 func (durationTypeInfo) Unmarshal(data []byte, value interface{}) error {
+	var d Duration
+	if len(data) > 0 {
+		var err error
+		d.Months, d.Days, d.Nanoseconds, err = decVints(data)
+		if err != nil {
+			return unmarshalErrorf("failed to unmarshal duration into %T: %s", value, err.Error())
+		}
+	}
+
 	switch v := value.(type) {
 	case *Duration:
-		if len(data) == 0 {
-			*v = Duration{
-				Months:      0,
-				Days:        0,
-				Nanoseconds: 0,
-			}
-			return nil
+		*v = d
+		return nil
+	case *time.Duration:
+		// months and days have no fixed length in nanoseconds
+		if d.Months != 0 || d.Days != 0 {
+			return unmarshalErrorf("can not unmarshal duration of %d months and %d days into %T (use Duration)", d.Months, d.Days, value)
 		}
-		months, days, nanos, err := decVints(data)
-		if err != nil {
-			return unmarshalErrorf("failed to unmarshal duration into %T: %s", value, err.Error())
-		}
-		*v = Duration{
-			Months:      months,
-			Days:        days,
-			Nanoseconds: nanos,
-		}
+		*v = time.Duration(d.Nanoseconds)
 		return nil
 	case *interface{}:
-		if len(data) == 0 {
-			*v = Duration{
-				Months:      0,
-				Days:        0,
-				Nanoseconds: 0,
-			}
-			return nil
-		}
-		months, days, nanos, err := decVints(data)
-		if err != nil {
-			return unmarshalErrorf("failed to unmarshal duration into %T: %s", value, err.Error())
-		}
-		*v = Duration{
-			Months:      months,
-			Days:        days,
-			Nanoseconds: nanos,
-		}
+		*v = d
 		return nil
 	}
-	return unmarshalErrorf("can not unmarshal duration into %T. Accepted types: *Duration, *interface{}.", value)
+	return unmarshalErrorf("can not unmarshal duration into %T. Accepted types: *Duration, *time.Duration, *interface{}.", value)
 }
 
 func decVints(data []byte) (int32, int32, int64, error) {
