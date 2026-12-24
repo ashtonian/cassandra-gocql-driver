@@ -1000,10 +1000,17 @@ func (d *refreshDebouncer) debounce() {
 	d.timer.Reset(d.interval)
 }
 
-// requests an immediate refresh which will cancel pending refresh requests
+// requests an immediate refresh which will cancel pending refresh requests. The returned channel is closed without a
+// value if the debouncer is stopped before the refresh.
 func (d *refreshDebouncer) refreshNow() <-chan error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.stopped {
+		// the flusher may be gone, and nothing else would answer the listener
+		ch := make(chan error)
+		close(ch)
+		return ch
+	}
 	if d.broadcaster == nil {
 		d.broadcaster = newErrorBroadcaster()
 		select {

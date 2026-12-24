@@ -506,6 +506,19 @@ func TestRefreshDebouncer_DeadlockOnStop(t *testing.T) {
 	}
 }
 
+func TestRefreshDebouncer_RefreshNowAfterStop(t *testing.T) {
+	d := newRefreshDebouncer(time.Hour, func() error { return nil })
+	d.stop()
+	select {
+	case _, ok := <-d.refreshNow():
+		if ok {
+			t.Error("refreshed after stop")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("refreshNow didn't return after stop")
+	}
+}
+
 func TestErrorBroadcaster_MultipleListeners(t *testing.T) {
 	b := newErrorBroadcaster()
 	defer b.stop()
