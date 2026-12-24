@@ -3325,3 +3325,24 @@ func TestUnmarshalTupleUnexportedField(t *testing.T) {
 		require.Error(t, Unmarshal(info, data, &struct{ A, b int }{}))
 	})
 }
+
+func TestUnmarshalUDTUnexportedField(t *testing.T) {
+	info := UDTTypeInfo{Elements: []UDTField{
+		{Name: "a", Type: intTypeInfo{}},
+		{Name: "b", Type: intTypeInfo{}},
+		{Name: "c", Type: intTypeInfo{}},
+	}}
+	data := []byte("\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00\x03")
+
+	var dest struct {
+		a      int // matched by name
+		tagged int `cql:"b"`
+		C      int `cql:"c"`
+	}
+	require.NotPanics(t, func() {
+		require.NoError(t, Unmarshal(info, data, &dest))
+	})
+	require.Zero(t, dest.a)
+	require.Zero(t, dest.tagged)
+	require.Equal(t, 3, dest.C)
+}
