@@ -49,12 +49,15 @@ type unsetColumn struct{}
 // UnsetValue is only available when using the version 4 of the protocol.
 var UnsetValue = unsetColumn{}
 
+var errNamedValuesInBatch = errors.New("gocql: named query values are not supported in batches, please see https://issues.apache.org/jira/browse/CASSANDRA-10246")
+
 type namedValue struct {
 	name  string
 	value interface{}
 }
 
-// NamedValue produce a value which will bind to the named parameter in a query
+// NamedValue produce a value which will bind to the named parameter in a query.
+// If all values of a query are named they can be in any order.
 func NamedValue(name string, value interface{}) interface{} {
 	return &namedValue{
 		name:  name,
@@ -1998,7 +2001,7 @@ func (f *framer) writeBatchFrame(streamID int, w *writeBatchFrame, customPayload
 				// TODO: move this check into the caller and set a flag on writeBatchFrame
 				// to indicate using named values
 				if f.proto <= protoVersion5 {
-					return fmt.Errorf("gocql: named query values are not supported in batches, please see https://issues.apache.org/jira/browse/CASSANDRA-10246")
+					return errNamedValuesInBatch
 				}
 				flags |= flagWithNameValues
 				f.writeString(col.name)

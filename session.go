@@ -2263,6 +2263,10 @@ func createRoutingKey(meta *StatementMetadata, values []interface{}) ([]byte, er
 		return nil, nil
 	}
 
+	values, err := orderNamedValues(meta.BindColumns, values)
+	if err != nil {
+		return nil, err
+	}
 	if len(values) != len(meta.BindColumns) {
 		return nil, errors.New("gocql: number of values does not match the number of bind columns")
 	}
@@ -2271,7 +2275,7 @@ func createRoutingKey(meta *StatementMetadata, values []interface{}) ([]byte, er
 		// single column routing key
 		routingKey, err := Marshal(
 			meta.BindColumns[meta.PKBindColumnIndexes[0]].TypeInfo,
-			values[meta.PKBindColumnIndexes[0]],
+			unnamedValue(values[meta.PKBindColumnIndexes[0]]),
 		)
 		if err != nil {
 			return nil, err
@@ -2285,7 +2289,7 @@ func createRoutingKey(meta *StatementMetadata, values []interface{}) ([]byte, er
 	for i := range meta.PKBindColumnIndexes {
 		encoded, err := Marshal(
 			meta.BindColumns[meta.PKBindColumnIndexes[i]].TypeInfo,
-			values[meta.PKBindColumnIndexes[i]],
+			unnamedValue(values[meta.PKBindColumnIndexes[i]]),
 		)
 		if err != nil {
 			return nil, err
