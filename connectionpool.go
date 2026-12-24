@@ -139,8 +139,9 @@ func connConfig(cfg *ClusterConfig) (*ConnConfig, error) {
 		}
 
 		hostDialer = &defaultHostDialer{
-			dialer:    dialer,
-			tlsConfig: tlsConfig,
+			dialer:           dialer,
+			tlsConfig:        tlsConfig,
+			handshakeTimeout: cfg.ConnectTimeout,
 		}
 	}
 

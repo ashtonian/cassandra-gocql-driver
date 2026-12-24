@@ -133,7 +133,8 @@ type ClusterConfig struct {
 	// does not receive a response within the ConnectTimeout period.
 	// ConnectTimeout is applied to the connection setup queries independently.
 	// ConnectTimeout also limits the duration of dialing a new TCP connection
-	// in case there is no Dialer nor HostDialer configured.
+	// in case there is no Dialer nor HostDialer configured, and of the TLS
+	// handshake in case there is no HostDialer configured.
 	// ConnectTimeout has a default value of 11 seconds.
 	ConnectTimeout time.Duration
 

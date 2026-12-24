@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 )
 
 // HostDialer allows customizing connection to cluster nodes.
@@ -104,6 +105,8 @@ type TargetedHostDialer interface {
 type defaultHostDialer struct {
 	dialer    Dialer
 	tlsConfig *tls.Config
+	// handshakeTimeout limits the TLS handshake; zero means no limit.
+	handshakeTimeout time.Duration
 }
 
 func (hd *defaultHostDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
@@ -120,6 +123,11 @@ func (hd *defaultHostDialer) DialHost(ctx context.Context, host *HostInfo) (*Dia
 	conn, err := hd.dialer.DialContext(ctx, "tcp", connAddr)
 	if err != nil {
 		return nil, err
+	}
+	if hd.tlsConfig != nil && hd.handshakeTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, hd.handshakeTimeout)
+		defer cancel()
 	}
 	addr := host.HostnameAndPort()
 	return WrapTLS(ctx, conn, addr, hd.tlsConfig)
