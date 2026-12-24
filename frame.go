@@ -507,11 +507,14 @@ func (f *framer) parseFrame() (frame, error) {
 		return nil, NewErrProtocol("got a request frame from server: %v", f.header.version)
 	}
 
+	var err error
 	if f.header.flags&flagTracing == flagTracing {
-		f.readTrace()
+		err = f.readTrace()
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	var err error
 	if f.header.flags&flagWarning == flagWarning {
 		f.header.warnings, err = f.readStringList()
 		if err != nil {
@@ -791,6 +794,10 @@ func (f *framer) readErrorMap() (ErrorMap, error) {
 	if err != nil {
 		return nil, err
 	}
+	// each entry has at least an address length, 4 bytes of address and a short
+	if numErrs < 0 || numErrs > len(f.buf)/7 {
+		return nil, fmt.Errorf("invalid number of failures in error frame: %d", numErrs)
+	}
 	errMap := make(ErrorMap, numErrs)
 	for i := 0; i < numErrs; i++ {
 		ip, err := f.readInetAdressOnly()
@@ -852,15 +859,16 @@ func (f *framer) writeTo(w io.Writer) error {
 	return err
 }
 
-func (f *framer) readTrace() {
+func (f *framer) readTrace() error {
 	if len(f.buf) < 16 {
-		panic(fmt.Errorf("not enough bytes in buffer to read trace uuid require 16 got: %d", len(f.buf)))
+		return fmt.Errorf("not enough bytes in buffer to read trace uuid require 16 got: %d", len(f.buf))
 	}
 	if len(f.traceID) != 16 {
 		f.traceID = make([]byte, 16)
 	}
 	copy(f.traceID, f.buf[:16])
 	f.buf = f.buf[16:]
+	return nil
 }
 
 type readyFrame struct {
@@ -1100,11 +1108,18 @@ func (f *framer) parsePreparedMetadata() (preparedMetadata, error) {
 		if err != nil {
 			return preparedMetadata{}, err
 		}
+		// each index is a short
+		if pkeyCount < 0 || pkeyCount > len(f.buf)/2 {
+			return preparedMetadata{}, fmt.Errorf("invalid partition key column count: %d", pkeyCount)
+		}
 		pkeys := make([]int, pkeyCount)
 		for i := 0; i < pkeyCount; i++ {
 			c, err := f.readShort()
 			if err != nil {
 				return preparedMetadata{}, err
+			}
+			if int(c) >= meta.colCount {
+				return preparedMetadata{}, fmt.Errorf("invalid partition key column index %d with %d columns", c, meta.colCount)
 			}
 			pkeys[i] = int(c)
 		}
@@ -1697,7 +1712,7 @@ func (f *framer) parseEventFrame() (frame, error) {
 		// this should work for all versions
 		return f.parseResultSchemaChange()
 	default:
-		panic(fmt.Errorf("gocql: unknown event type: %q", eventType))
+		return nil, fmt.Errorf("gocql: unknown event type: %q", eventType)
 	}
 
 }
@@ -2125,6 +2140,9 @@ func (f *framer) readLongString() (string, error) {
 		return "", err
 	}
 
+	if size < 0 {
+		return "", fmt.Errorf("invalid length of long string: %d", size)
+	}
 	if len(f.buf) < size {
 		return "", fmt.Errorf("not enough bytes in buffer to read long string require %d got: %d", size, len(f.buf))
 	}
@@ -2195,7 +2213,7 @@ func (f *framer) readInetAdressOnly() (net.IP, error) {
 		return nil, fmt.Errorf("invalid IP size: %d", size)
 	}
 
-	if len(f.buf) < 1 {
+	if len(f.buf) < int(size) {
 		return nil, fmt.Errorf("not enough bytes in buffer to read inet require %d got: %d", size, len(f.buf))
 	}
 
