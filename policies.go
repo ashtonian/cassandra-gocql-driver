@@ -801,6 +801,10 @@ func (t *tokenAwareHostPolicy) ringReplicas(meta *clusterMeta, qry ExecutableSta
 		}
 	}
 	host, _ := meta.tokenRing.GetHostForToken(token)
+	if host == nil {
+		// no known host has tokens
+		return nil
+	}
 	return []*HostInfo{host}
 }
 
@@ -825,6 +829,9 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	replicas := t.locatedReplicas(meta, qry, token)
 	if len(replicas) == 0 {
 		replicas = t.ringReplicas(meta, qry, token)
+	}
+	if len(replicas) == 0 {
+		return t.fallback.Pick(qry)
 	}
 	if t.shuffleReplicas && len(replicas) > 1 {
 		replicas = shuffleHosts(replicas)

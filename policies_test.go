@@ -1462,3 +1462,26 @@ func TestHostMetricsHostsSharingAddress(t *testing.T) {
 	require.Equal(t, 1, metrics.attempt(time.Second, b).Attempts)
 	require.Equal(t, 2, metrics.attempt(time.Second, a).Attempts)
 }
+
+func TestTokenAwarePolicyWithoutTokens(t *testing.T) {
+	host := &HostInfo{hostId: "0", connectAddress: net.IPv4(192, 0, 2, 1), dataCenter: "dc1", rack: "rack1"}
+	fallbacks := map[string]func() HostSelectionPolicy{
+		"round robin": RoundRobinHostPolicy,
+		"dc aware":    func() HostSelectionPolicy { return DCAwareRoundRobinPolicy("dc1") },
+		"rack aware":  func() HostSelectionPolicy { return RackAwareRoundRobinPolicy("dc1", "rack1") },
+	}
+	for name, fallback := range fallbacks {
+		t.Run(name, func(t *testing.T) {
+			policy := TokenAwareHostPolicy(fallback())
+			policy.AddHost(host)
+			policy.SetPartitioner("org.apache.cassandra.dht.Murmur3Partitioner")
+
+			query := newInternalQuery(&Query{routingKey: []byte("key")}, nil)
+			require.NotPanics(t, func() {
+				next := policy.Pick(query)
+				require.Equal(t, host, next().Info())
+				require.Nil(t, next())
+			})
+		})
+	}
+}
