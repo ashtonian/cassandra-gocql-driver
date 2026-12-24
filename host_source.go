@@ -209,13 +209,21 @@ func NewHostInfoFromAddrPort(addr net.IP, port int) (*HostInfo, error) {
 	return host, nil
 }
 
+// Equal reports whether h and host are the same node. Nodes are identified by
+// their host ID, since several can share an address, and a node can replace
+// another at its address. If one of the two has no host ID, the address and
+// port are compared.
 func (h *HostInfo) Equal(host *HostInfo) bool {
 	if h == host {
 		// prevent rlock reentry
 		return true
 	}
 
-	return h.ConnectAddress().Equal(host.ConnectAddress())
+	id, otherID := h.HostID(), host.HostID()
+	if id != "" && otherID != "" {
+		return id == otherID
+	}
+	return h.ConnectAddress().Equal(host.ConnectAddress()) && h.Port() == host.Port()
 }
 
 func (h *HostInfo) Peer() net.IP {

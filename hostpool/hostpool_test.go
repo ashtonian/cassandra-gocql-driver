@@ -94,3 +94,33 @@ func TestHostPolicy_HostPool(t *testing.T) {
 	}
 	actualD.Mark(nil)
 }
+
+func TestHostPolicy_HostPoolSharedAddress(t *testing.T) {
+	newHost := func(port int) *gocql.HostInfo {
+		host, err := gocql.NewTestHostInfoFromRow(map[string]interface{}{
+			"peer":        net.ParseIP("192.0.2.1"),
+			"native_port": port,
+			"host_id":     gocql.MustRandomUUID(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return host
+	}
+	first, second := newHost(9042), newHost(9043)
+	policy := HostPoolHostPolicy(hostpool.New(nil))
+	policy.AddHost(first)
+	policy.AddHost(second)
+
+	next := policy.Pick(nil)
+	picked := map[string]bool{next().Info().HostID(): true, next().Info().HostID(): true}
+	if !picked[first.HostID()] || !picked[second.HostID()] {
+		t.Fatalf("expected both hosts to be picked, got %v", picked)
+	}
+
+	policy.RemoveHost(first)
+	host := policy.Pick(nil)()
+	if host == nil || host.Info().HostID() != second.HostID() {
+		t.Fatalf("expected the second host after the first was removed, got %v", host)
+	}
+}
