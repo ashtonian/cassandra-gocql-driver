@@ -1964,6 +1964,7 @@ func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm
 
 	switch x := resp.(type) {
 	case *resultVoidFrame:
+		iter.framer = framer
 		return iter
 	case *RequestErrUnprepared:
 		stmt, found := stmts[string(x.StatementId)]
