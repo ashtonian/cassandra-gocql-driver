@@ -29,6 +29,7 @@ package gocql
 
 import (
 	"fmt"
+	"net"
 	"sort"
 	"testing"
 
@@ -255,4 +256,47 @@ func TestPlacementStrategy_NetworkStrategy_ReturnEmptyReplicaMapWhenNoReplicasIn
 
 	replicas := strat.replicaMap(&tokenRing{hosts: hosts, tokens: tokens}, nopLoggerSingleton)
 	require.Empty(t, replicas, "expected no replicas, got %d", len(replicas))
+}
+
+// Nodes that use vnodes have several tokens, and the ring can have two of the
+// same node before it has one of every node.
+func TestPlacementStrategy_NetworkStrategy_DistinctReplicas(t *testing.T) {
+	newHost := func(id, dc, rack string) *HostInfo {
+		return &HostInfo{hostId: id, dataCenter: dc, rack: rack, connectAddress: net.IPv4(192, 0, 2, id[1])}
+	}
+	a, b, c, d := newHost("h0", "dc1", "r1"), newHost("h1", "dc1", "r1"), newHost("h2", "dc1", "r1"), newHost("h3", "dc1", "r2")
+	other := newHost("h4", "dc2", "r1")
+
+	tests := []struct {
+		name  string
+		rf    map[string]int
+		hosts []*HostInfo
+		ring  []*HostInfo
+		want  []*HostInfo // replicas of the first token
+	}{
+		{"single rack", map[string]int{"dc1": 3}, []*HostInfo{a, b, c}, []*HostInfo{a, a, b, c}, []*HostInfo{a, b, c}},
+		{"skipped twice", map[string]int{"dc1": 3}, []*HostInfo{a, b, d}, []*HostInfo{a, b, b, d}, []*HostInfo{a, d, b}},
+		{"skipped after it was used", map[string]int{"dc1": 3}, []*HostInfo{a, b, d}, []*HostInfo{a, a, d, b}, []*HostInfo{a, d, b}},
+		{"fewer nodes than replicas", map[string]int{"dc1": 3}, []*HostInfo{a, b}, []*HostInfo{a, a, b, b}, []*HostInfo{a, b}},
+		{"two datacenters", map[string]int{"dc1": 2, "dc2": 3}, []*HostInfo{a, b, other}, []*HostInfo{a, a, other, other, b}, []*HostInfo{a, other, b}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokens := make([]hostToken, len(tt.ring))
+			for i, h := range tt.ring {
+				tokens[i] = hostToken{token: intToken(i), host: h}
+			}
+			replicas := newNetworkTopology(tt.rf).replicaMap(&tokenRing{hosts: tt.hosts, tokens: tokens}, nopLogger{})
+			require.Len(t, replicas, len(tokens))
+			got := make([]string, 0, len(replicas[0].hosts))
+			for _, h := range replicas[0].hosts {
+				got = append(got, h.hostId)
+			}
+			want := make([]string, 0, len(tt.want))
+			for _, h := range tt.want {
+				want = append(want, h.hostId)
+			}
+			require.Equal(t, want, got)
+		})
+	}
 }

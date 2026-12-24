@@ -241,20 +241,6 @@ func (n *networkTopology) replicationFactor(dc string) int {
 	return n.dcs[dc]
 }
 
-func (n *networkTopology) haveRF(replicaCounts map[string]int) bool {
-	if len(replicaCounts) != len(n.dcs) {
-		return false
-	}
-
-	for dc, rf := range n.dcs {
-		if rf != replicaCounts[dc] {
-			return false
-		}
-	}
-
-	return true
-}
-
 func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogger) tokenRingReplicas {
 	dcRacks := make(map[string]map[string]struct{}, len(n.dcs))
 	// skipped hosts in a dc
@@ -264,9 +250,12 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 	// dc -> racks
 	seenDCRacks := make(map[string]map[string]struct{}, len(n.dcs))
 
+	// number of hosts per dc
+	hostsInDC := make(map[string]int, len(n.dcs))
 	for _, h := range tokenRing.hosts {
 		dc := h.DataCenter()
 		rack := h.Rack()
+		hostsInDC[dc]++
 
 		racks, ok := dcRacks[dc]
 		if !ok {
@@ -284,8 +273,14 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 	tokens := tokenRing.tokens
 	replicaRing := make(tokenRingReplicas, 0, len(tokens))
 
+	// a dc can't have more replicas than hosts
+	rfs := make(map[string]int, len(n.dcs))
 	var totalRF int
-	for _, rf := range n.dcs {
+	for dc, rf := range n.dcs {
+		if hosts := hostsInDC[dc]; rf > hosts {
+			rf = hosts
+		}
+		rfs[dc] = rf
 		totalRF += rf
 	}
 
@@ -307,8 +302,7 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 		}
 
 		replicas := make([]*HostInfo, 0, totalRF)
-		for j := 0; j < len(tokens) && (len(replicas) < totalRF && !n.haveRF(replicasInDC)); j++ {
-			// TODO: ensure we dont add the same host twice
+		for j := 0; j < len(tokens) && len(replicas) < totalRF; j++ {
 			p := i + j
 			if p >= len(tokens) {
 				p -= len(tokens)
@@ -318,7 +312,7 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 			dc := h.DataCenter()
 			rack := h.Rack()
 
-			rf := n.dcs[dc]
+			rf := rfs[dc]
 			if rf == 0 {
 				// skip this DC, dont know about it or replication factor is zero
 				continue
@@ -335,6 +329,9 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 				continue
 			} else if _, ok := dcRacks[dc][rack]; !ok {
 				// dont know about this rack
+				continue
+			} else if containsHost(replicas, h) || containsHost(skipped[dc], h) {
+				// a host has several tokens if it uses vnodes
 				continue
 			}
 
@@ -409,4 +406,13 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 	}
 
 	return replicaRing
+}
+
+func containsHost(hosts []*HostInfo, host *HostInfo) bool {
+	for _, h := range hosts {
+		if h == host {
+			return true
+		}
+	}
+	return false
 }
