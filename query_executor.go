@@ -917,6 +917,12 @@ func (b *internalBatch) GetRoutingKey() ([]byte, error) {
 }
 
 func (b *internalBatch) Keyspace() string {
+	// The keyspace of the statement the routing key was taken from, which can
+	// name another one than the batch's.
+	routingKeyspace := b.routingInfo.getKeyspace()
+	if routingKeyspace != "" {
+		return routingKeyspace
+	}
 	return b.batchOpts.keyspace
 }
 

@@ -39,6 +39,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/cassandra-gocql-driver/v2/internal/lru"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -938,6 +939,63 @@ func TestHostPolicy_TokenAware_MultiKeyspace(t *testing.T) {
 		expectHosts(t, "other keyspace fallback", iter, "1", "2")
 		expectNoMoreHosts(t, iter)
 	})
+}
+
+// TestHostPolicy_TokenAware_BatchToOtherKeyspace checks that a batch is sent to
+// the replicas of the keyspace its statements name, not to those of the
+// session's keyspace.
+func TestHostPolicy_TokenAware_BatchToOtherKeyspace(t *testing.T) {
+	createKeyspaceMeta := func(name string, replicationFactor int) *KeyspaceMetadata {
+		ksMeta := &KeyspaceMetadata{
+			Name:          name,
+			StrategyClass: "SimpleStrategy",
+			StrategyOptions: map[string]interface{}{
+				"class":              "SimpleStrategy",
+				"replication_factor": replicationFactor,
+			},
+		}
+		ksMeta.placementStrategy = getStrategy(ksMeta, nopLoggerSingleton)
+		return ksMeta
+	}
+	schema := &schemaMeta{
+		keyspaceMeta: map[string]*KeyspaceMetadata{
+			"session_ks": createKeyspaceMeta("session_ks", 1),
+			"other_ks":   createKeyspaceMeta("other_ks", 3),
+		},
+	}
+
+	policy := TokenAwareHostPolicy(RoundRobinHostPolicy())
+	policy.(*tokenAwareHostPolicy).getSchemaMeta = func() *schemaMeta { return schema }
+	policy.SetPartitioner("OrderedPartitioner")
+	for i, token := range []string{"00", "25", "50", "75"} {
+		host := &HostInfo{
+			hostId:         strconv.Itoa(i),
+			connectAddress: net.IPv4(10, 0, 0, byte(i+1)),
+			tokens:         []string{token},
+		}
+		policy.AddHost(host)
+	}
+
+	const stmt = "INSERT INTO other_ks.t (k) VALUES (?)"
+	prepared := &inflightCachedEntry{
+		value: &StatementMetadata{
+			Keyspace:            "other_ks",
+			Table:               "t",
+			BindColumns:         []ColumnInfo{{Name: "k", TypeInfo: varcharLikeTypeInfo{typ: TypeVarchar}}},
+			PKBindColumnIndexes: []int{0},
+		},
+	}
+	session := &Session{cfg: ClusterConfig{Keyspace: "session_ks"}}
+	session.routingMetadataCache.lru = lru.New(1)
+	session.routingMetadataCache.lru.Add("session_ks"+stmt, prepared)
+
+	batch := session.Batch(LoggedBatch).Query(stmt, "60")
+	iter := policy.Pick(newInternalBatch(batch, nil))
+	expectHosts(t, "replicas in other_ks", iter, "3")
+	expectHosts(t, "replicas in other_ks", iter, "0")
+	expectHosts(t, "replicas in other_ks", iter, "1")
+	expectHosts(t, "fallback", iter, "2")
+	expectNoMoreHosts(t, iter)
 }
 
 // TestHostPolicy_TokenAware_MultiKeyspace_WithShuffleReplicas tests that
