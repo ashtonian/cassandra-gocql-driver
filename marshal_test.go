@@ -3039,3 +3039,66 @@ func BenchmarkUnmarshal_TupleInterfaces(b *testing.B) {
 		}
 	}
 }
+
+type udtFieldRecorder map[string]string
+
+func (r udtFieldRecorder) UnmarshalUDT(name string, info TypeInfo, data []byte) error {
+	r[name] = string(data)
+	return nil
+}
+
+func TestUnmarshalMalformedLengths(t *testing.T) {
+	text := varcharLikeTypeInfo{typ: TypeVarchar}
+	list := CollectionType{typ: TypeList, Elem: text}
+	mapType := CollectionType{typ: TypeMap, Key: text, Elem: text}
+	tuple := TupleTypeInfo{Elems: []TypeInfo{text}}
+	udt := UDTTypeInfo{Elements: []UDTField{{Name: "a", Type: text}}}
+
+	negative := []byte("\xff\xff\xff\xff")
+	manyElements := []byte("\x00\x01\x00\x00\x00\x00\x00\x01x")
+	// 10 bytes are stated and 2 follow
+	truncated := []byte("\x00\x00\x00\x0a\x01\x02")
+	truncatedElement := append([]byte("\x00\x00\x00\x01"), truncated...)
+
+	type fields struct {
+		A string `cql:"a"`
+	}
+	tests := []struct {
+		name string
+		info TypeInfo
+		data []byte
+		dest interface{}
+	}{
+		{"negative list size", list, negative, new([]string)},
+		{"negative list size into an interface", list, negative, new(interface{})},
+		{"list size over the data", list, manyElements, new([]string)},
+		{"truncated list element", list, truncatedElement, new([]string)},
+		{"negative map size", mapType, negative, new(map[string]string)},
+		{"map size over the data", mapType, manyElements, new(map[string]string)},
+		{"truncated map key", mapType, truncatedElement, new(map[string]string)},
+		{"truncated tuple into values", tuple, truncated, []interface{}{new(string)}},
+		{"truncated tuple into an interface", tuple, truncated, new(interface{})},
+		{"truncated tuple into a struct", tuple, truncated, new(struct{ A string })},
+		{"truncated tuple into a slice", tuple, truncated, new([]string)},
+		{"truncated udt into a struct", udt, truncated, new(fields)},
+		{"truncated udt into a map", udt, truncated, new(map[string]interface{})},
+		{"truncated udt into an interface", udt, truncated, new(interface{})},
+		{"truncated udt into an unmarshaler", udt, truncated, udtFieldRecorder{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				require.Error(t, Unmarshal(tt.info, tt.data, tt.dest))
+			})
+		})
+	}
+
+	t.Run("destination is not allocated", func(t *testing.T) {
+		var l []string
+		require.Error(t, Unmarshal(list, manyElements, &l))
+		require.Nil(t, l)
+		var m map[string]string
+		require.Error(t, Unmarshal(mapType, manyElements, &m))
+		require.Nil(t, m)
+	})
+}
