@@ -132,4 +132,6 @@ type fixedLocator struct {
 	replicas []UUID
 }
 
-func (l *fixedLocator) LocateReplicas(string, string, int64) []UUID { return l.replicas }
+func (l *fixedLocator) LocateReplicas(ReplicaRequest) Replicas {
+	return Replicas{Hosts: l.replicas}
+}

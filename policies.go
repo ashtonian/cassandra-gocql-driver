@@ -492,15 +492,31 @@ func TokenAwareHostPolicy(fallback HostSelectionPolicy, opts ...func(*tokenAware
 // replicas, skips hosts that are down, shuffles the replicas if it is configured
 // to, and tries the hosts of its fallback policy last.
 type ReplicaLocator interface {
-	// LocateReplicas returns the IDs of the hosts that store the partitions with
-	// token in a table, in the order of preference, or nil if it does not know
-	// them. The policy does not modify the slice, and ignores hosts that are not
-	// in the cluster.
+	// LocateReplicas returns the replicas of the partitions with the token of
+	// req in its table, or the zero Replicas if it does not know them.
 	//
 	// LocateReplicas is called concurrently, for each query and batch whose
 	// token and table the driver knows, if the cluster uses the
 	// Murmur3Partitioner. It must return quickly and without blocking.
-	LocateReplicas(keyspace, table string, token int64) []UUID
+	LocateReplicas(req ReplicaRequest) Replicas
+}
+
+// ReplicaRequest names the partitions that a ReplicaLocator is asked for. Fields
+// may be added in later versions.
+type ReplicaRequest struct {
+	Keyspace string
+	Table    string
+	// Token is the token of the partitions by the Murmur3Partitioner.
+	Token int64
+}
+
+// Replicas are the replicas that a ReplicaLocator knows. Fields may be added in
+// later versions, and their zero values will keep the behavior of this one.
+type Replicas struct {
+	// Hosts holds the IDs of the hosts that store the partitions, in the order
+	// of preference. The policy does not modify the slice, and ignores hosts
+	// that are not in the cluster. It uses the token ring if none is left.
+	Hosts []UUID
 }
 
 // clusterMeta holds metadata about cluster topology.
@@ -771,12 +787,16 @@ func (t *tokenAwareHostPolicy) locatedReplicas(meta *clusterMeta, qry Executable
 	if table == "" {
 		return nil
 	}
-	ids := t.replicaLocator.LocateReplicas(qry.Keyspace(), table, int64(murmur3))
-	if len(ids) == 0 {
+	located := t.replicaLocator.LocateReplicas(ReplicaRequest{
+		Keyspace: qry.Keyspace(),
+		Table:    table,
+		Token:    int64(murmur3),
+	})
+	if len(located.Hosts) == 0 {
 		return nil
 	}
-	replicas := make([]*HostInfo, 0, len(ids))
-	for _, id := range ids {
+	replicas := make([]*HostInfo, 0, len(located.Hosts))
+	for _, id := range located.Hosts {
 		host, known := meta.hostsByID[id]
 		if known {
 			replicas = append(replicas, host)
