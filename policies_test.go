@@ -1253,23 +1253,18 @@ func TestHostPolicy_TokenAware_SelectedHostsCarryRoutingToken(t *testing.T) {
 	}
 }
 
-type locatorCall struct {
-	keyspace, table string
-	token           int64
-}
-
 // testLocator returns the replicas it was given for ks.tbl.
 type testLocator struct {
 	replicas []UUID
-	calls    []locatorCall
+	calls    []ReplicaRequest
 }
 
-func (l *testLocator) LocateReplicas(keyspace, table string, token int64) []UUID {
-	l.calls = append(l.calls, locatorCall{keyspace, table, token})
-	if keyspace != "ks" || table != "tbl" {
-		return nil
+func (l *testLocator) LocateReplicas(req ReplicaRequest) Replicas {
+	l.calls = append(l.calls, req)
+	if req.Keyspace != "ks" || req.Table != "tbl" {
+		return Replicas{}
 	}
-	return l.replicas
+	return Replicas{Hosts: l.replicas}
 }
 
 func TestHostPolicy_TokenAware_ReplicaLocator(t *testing.T) {
@@ -1352,7 +1347,7 @@ func TestHostPolicy_TokenAware_ReplicaLocator(t *testing.T) {
 			if tt.table == "" {
 				require.Empty(t, locator.calls)
 			} else {
-				require.Equal(t, []locatorCall{{"ks", tt.table, token}}, locator.calls)
+				require.Equal(t, []ReplicaRequest{{Keyspace: "ks", Table: tt.table, Token: token}}, locator.calls)
 			}
 		})
 	}
