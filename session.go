@@ -1734,6 +1734,7 @@ type iterScanner struct {
 }
 
 func (is *iterScanner) Next() bool {
+	is.valid = false
 	iter := is.iter
 	if iter.err != nil {
 		return false

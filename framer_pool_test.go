@@ -337,6 +337,30 @@ func TestScannedValuesOutliveRecycledFramers(t *testing.T) {
 	}
 }
 
+// TestScannerInvalidatesRowOfRecycledFramer checks that a row which was not
+// scanned before the scanner moved past its page can no longer be scanned: the
+// page's buffer is already reused for other responses.
+func TestScannerInvalidatesRowOfRecycledFramer(t *testing.T) {
+	p := newFramerPool(responseFramers, fixedCompressor(nil), protoVersion4, GlobalTypes)
+	page := p.get()
+	page.header = &frameHeader{version: protoVersion4 | protoDirectionMask, op: opResult}
+	page.buf = echoRowsBody([]byte("first page"))
+	parsed, err := page.parseFrame()
+	require.NoError(t, err)
+	rows := parsed.(*resultRowsFrame)
+	lastPage := &nextIter{next: &Iter{meta: rows.meta}}
+	lastPage.once.Do(func() {})
+	scanner := (&Iter{framer: page, meta: rows.meta, numRows: rows.numRows, next: lastPage}).Scanner()
+
+	require.True(t, scanner.Next())
+	require.False(t, scanner.Next())
+
+	var value []byte
+	require.EqualError(t, scanner.Scan(&value), "gocql: Scan called without calling Next")
+	require.Empty(t, value)
+	require.NoError(t, scanner.Err())
+}
+
 // TestPooledFramersConcurrentQueries runs many concurrent queries on one
 // connection, with response sizes from a few bytes to several v5 segments,
 // and checks that every response carries exactly its own request's data.
