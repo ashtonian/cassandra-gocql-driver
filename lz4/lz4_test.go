@@ -38,6 +38,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +57,10 @@ func TestLZ4Compressor(t *testing.T) {
 	decoded, err := c.AppendDecompressedWithLength(nil, []byte{0, 0, 0, 0, 5, 7, 8})
 	require.NoError(t, err)
 	require.Nil(t, decoded)
+
+	decoded, err = c.AppendDecompressedWithLength([]byte("dst"), []byte{0, 0, 0, 0, 5, 7, 8})
+	require.NoError(t, err)
+	require.Equal(t, []byte("dst"), decoded)
 
 	original := []byte("My Test String")
 	encoded, err := c.AppendCompressedWithLength(nil, original)
@@ -138,10 +143,14 @@ func TestLZ4Compressor_AppendCompressedDecompressed(t *testing.T) {
 	_, err := c.AppendDecompressed(nil, []byte{0, 1, 2, 4, 5}, invalidUncompressedLength)
 	require.EqualError(t, err, "lz4: invalid source or destination buffer too short")
 
+	decoded, err := c.AppendDecompressed([]byte("dst"), []byte{5, 7, 8}, 0)
+	require.NoError(t, err)
+	require.Equal(t, []byte("dst"), decoded)
+
 	original := []byte("My Test String")
 	encoded, err := c.AppendCompressed(nil, original)
 	require.NoError(t, err)
-	decoded, err := c.AppendDecompressed(nil, encoded, uint32(len(original)))
+	decoded, err = c.AppendDecompressed(nil, encoded, uint32(len(original)))
 	require.NoError(t, err)
 	require.Equal(t, original, decoded)
 }
@@ -319,12 +328,6 @@ func TestLZ4Compressor_AppendGrowSliceWithData(t *testing.T) {
 	}
 }
 
-func createBufWithCapAndData(data string, cap int) []byte {
-	buf := make([]byte, cap)
-	copy(buf, data)
-	return buf[:len(data)]
-}
-
 func TestLZ4Compressor_CompressWithCapacityDoesNotAllocate(t *testing.T) {
 	if raceEnabled {
 		t.Skip("sync.Pool drops values at random under the race detector")
@@ -382,4 +385,10 @@ func TestLZ4Compressor_ConcurrentCompress(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func createBufWithCapAndData(data string, cap int) []byte {
+	buf := make([]byte, cap)
+	copy(buf, data)
+	return buf[:len(data)]
 }

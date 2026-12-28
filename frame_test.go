@@ -40,6 +40,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// encodeTestSegment encodes payload as one v5 segment, compressed with
+// compressor if it is set, the way the driver sends it.
+func encodeTestSegment(t testing.TB, payload []byte, selfContained bool, compressor Compressor) []byte {
+	t.Helper()
+	segment, err := newFramer(compressor, protoVersion5, nil).appendSegment(nil, payload, selfContained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return segment
+}
+
 func TestFuzzBugs(t *testing.T) {
 	// these inputs are found using go-fuzz (https://github.com/dvyukov/go-fuzz)
 	// and should cause a panic unless fixed.
@@ -74,7 +85,7 @@ func TestFuzzBugs(t *testing.T) {
 		}
 
 		framer := newFramer(nil, byte(head.version), GlobalTypes)
-		err = framer.readFrame(r, &head)
+		err = framer.readFrame(r, &head, nil)
 		if err != nil {
 			continue
 		}
@@ -122,7 +133,7 @@ func TestFrameReadTooLong(t *testing.T) {
 		length:  r.Len() - frameHeadSize,
 	}
 
-	err := framer.readFrame(r, &head)
+	err := framer.readFrame(r, &head, nil)
 	if err != ErrFrameTooBig {
 		t.Fatalf("expected to get %v got %v", ErrFrameTooBig, err)
 	}
@@ -361,14 +372,14 @@ func Test_readUncompressedFrame(t *testing.T) {
 			err := req.buildFrame(framer, 128)
 			require.NoError(t, err)
 
-			frame, err := newUncompressedSegment(framer.buf, true)
-			require.NoError(t, err)
+			frame := encodeTestSegment(t, framer.buf, true, nil)
 
 			if tt.modifyFrame != nil {
 				frame = tt.modifyFrame(frame)
 			}
 
-			readFrame, isSelfContained, err := readUncompressedSegment(bytes.NewReader(frame))
+			var segments segmentReader
+			readFrame, isSelfContained, err := segments.read(bytes.NewReader(frame), nil)
 
 			if tt.expectedErr != "" {
 				require.Error(t, err)
@@ -472,14 +483,14 @@ func Test_readCompressedFrame(t *testing.T) {
 			err := req.buildFrame(framer, 128)
 			require.NoError(t, err)
 
-			frame, err := newCompressedSegment(framer.buf, true, testMockedCompressor{})
-			require.NoError(t, err)
+			frame := encodeTestSegment(t, framer.buf, true, testMockedCompressor{})
 
 			if tt.modifyFrameFn != nil {
 				frame = tt.modifyFrameFn(frame)
 			}
 
-			readFrame, selfContained, err := readCompressedSegment(bytes.NewReader(frame), tt.compressor)
+			var segments segmentReader
+			readFrame, selfContained, err := segments.read(bytes.NewReader(frame), tt.compressor)
 
 			switch {
 			case tt.expectedErrorMsg != "":
@@ -1210,6 +1221,122 @@ func TestParseFrameInvalidBody(t *testing.T) {
 			require.NotPanics(t, func() {
 				_, err := f.parseFrame()
 				require.ErrorContains(t, err, tt.wantErr)
+			})
+		})
+	}
+}
+
+// TestFramerCopiesBytesThatOutliveTheFrame checks that values handed to code
+// which may keep them after the response is consumed (custom payloads,
+// authenticators, cached type info) do not alias the frame's buffer, which is
+// reused for later frames.
+func TestFramerCopiesBytesThatOutliveTheFrame(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(f *framer)
+		read  func(f *framer) ([]byte, error)
+	}{
+		{
+			name:  "custom payload value",
+			write: func(f *framer) { f.writeBytesMap(map[string][]byte{"key": []byte("payload")}) },
+			read: func(f *framer) ([]byte, error) {
+				m, err := f.readBytesMap()
+				return m["key"], err
+			},
+		},
+		{
+			name:  "auth challenge",
+			write: func(f *framer) { f.writeBytes([]byte("challenge")) },
+			read: func(f *framer) ([]byte, error) {
+				frame, err := f.parseAuthChallengeFrame()
+				if err != nil {
+					return nil, err
+				}
+				return frame.(*authChallengeFrame).data, nil
+			},
+		},
+		{
+			name:  "auth success",
+			write: func(f *framer) { f.writeBytes([]byte("success")) },
+			read: func(f *framer) ([]byte, error) {
+				frame, err := f.parseAuthSuccessFrame()
+				if err != nil {
+					return nil, err
+				}
+				return frame.(*authSuccessFrame).data, nil
+			},
+		},
+		{
+			name:  "type info byte parameter",
+			write: func(f *framer) { f.writeShortBytes([]byte("param")) },
+			read: func(f *framer) ([]byte, error) {
+				v, err := f.readParam([]byte(nil))
+				if err != nil {
+					return nil, err
+				}
+				return v.([]byte), nil
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFramer(nil, protoVersion4, nil)
+			f.header = &frameHeader{}
+			tt.write(f)
+			body := f.buf
+
+			got, err := tt.read(f)
+			require.NoError(t, err)
+			want := append([]byte(nil), got...)
+			for i := range body {
+				body[i] = 0xff
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+
+	t.Run("null value stays nil", func(t *testing.T) {
+		f := newFramer(nil, protoVersion4, nil)
+		f.writeBytes(nil)
+		got, err := f.readBytesCopy()
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+}
+
+func TestReadFrameReusesBuffers(t *testing.T) {
+	body := bytes.Repeat([]byte("row data "), 512)
+	for _, c := range []Compressor{lz4.LZ4Compressor{}, snappy.SnappyCompressor{}} {
+		t.Run(c.Name(), func(t *testing.T) {
+			compressed, err := c.AppendCompressedWithLength(nil, body)
+			require.NoError(t, err)
+			head := frameHeader{flags: flagCompress, length: len(compressed)}
+			r := bytes.NewReader(nil)
+			read := func(f *framer, scratch *scratchBuffer) {
+				r.Reset(compressed)
+				if err := f.readFrame(r, &head, scratch); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			t.Run("a reused framer and scratch do not allocate", func(t *testing.T) {
+				var scratch scratchBuffer
+				f := newFramer(c, protoVersion4, nil)
+				read(f, &scratch)
+				assert.Zero(t, testing.AllocsPerRun(100, func() { read(f, &scratch) }))
+			})
+
+			t.Run("the body does not alias the scratch buffer", func(t *testing.T) {
+				var scratch scratchBuffer
+				first := newFramer(c, protoVersion4, nil)
+				read(first, &scratch)
+				require.Equal(t, body, first.buf)
+				read(newFramer(c, protoVersion4, nil), &scratch)
+				for i := range scratch.buf {
+					scratch.buf[i] = 0xff
+				}
+				assert.Equal(t, body, first.buf)
 			})
 		})
 	}

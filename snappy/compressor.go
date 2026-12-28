@@ -24,28 +24,27 @@
 
 package snappy
 
-import "github.com/golang/snappy"
+import (
+	"errors"
+	"slices"
+
+	"github.com/klauspost/compress/s2"
+)
 
 // SnappyCompressor implements the Compressor interface and can be used to
 // compress incoming and outgoing frames. The snappy compression algorithm
 // aims for very high speeds and reasonable compression.
+//
+// It writes the standard snappy block format. On amd64 and arm64 with the gc
+// toolchain it encodes with the assembly encoders of
+// github.com/klauspost/compress/s2, which leave the stack of the goroutine
+// sending the request as it was; other builds encode with
+// github.com/golang/snappy. It decodes with s2, whose decoder also accepts the
+// S2 extensions of the snappy format, in blocks that expand by no more than a
+// snappy block can.
 type SnappyCompressor struct{}
 
-func (s SnappyCompressor) Name() string {
-	return "snappy"
-}
-
-func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
-	return snappy.Encode(dst, src), nil
-}
-
-func (s SnappyCompressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, error) {
-	err := checkDecodedLength(src)
-	if err != nil {
-		return nil, err
-	}
-	return snappy.Decode(dst, src)
-}
+var errSourceTooLarge = errors.New("snappy: source is too large to encode")
 
 // The element of a snappy block that expands the most is a copy of
 // densestCopyLength bytes, which takes densestCopySize bytes.
@@ -54,18 +53,43 @@ const (
 	densestCopySize   = 3
 )
 
-// checkDecodedLength rejects a block that states a length which a block of
-// its size cannot decode to. The length is read from the connection, and is
-// checked before it is allocated.
-func checkDecodedLength(block []byte) error {
-	decodedLength, err := snappy.DecodedLen(block)
+func (s SnappyCompressor) Name() string {
+	return "snappy"
+}
+
+// AppendCompressedWithLength appends the snappy block encoding of src to dst.
+// The block format starts with the uncompressed length, so no separate length
+// prefix is written.
+func (s SnappyCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
+	maxLen := maxEncodedLen(len(src))
+	if maxLen < 0 {
+		return nil, errSourceTooLarge
+	}
+	dst = slices.Grow(dst, maxLen)
+	encoded := encode(dst[len(dst):len(dst)+maxLen], src)
+	return dst[:len(dst)+len(encoded)], nil
+}
+
+// AppendDecompressedWithLength decodes the snappy block in src, whose
+// uncompressed length is its own prefix, and appends the result to dst.
+//
+// A block that states a length which a snappy block of its size cannot decode
+// to is rejected. The length is read from the connection, and is checked
+// before it is allocated.
+func (s SnappyCompressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, error) {
+	n, err := s2.DecodedLen(src)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if uint64(decodedLength)*densestCopySize > uint64(len(block))*densestCopyLength {
-		return snappy.ErrCorrupt
+	if uint64(n)*densestCopySize > uint64(len(src))*densestCopyLength {
+		return nil, s2.ErrCorrupt
 	}
-	return nil
+	dst = slices.Grow(dst, n)
+	decoded, err := s2.Decode(dst[len(dst):], src)
+	if err != nil {
+		return nil, err
+	}
+	return dst[:len(dst)+len(decoded)], nil
 }
 
 func (s SnappyCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {

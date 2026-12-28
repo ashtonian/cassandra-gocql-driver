@@ -178,6 +178,23 @@ type Conn struct {
 
 	headerBuf [frameHeadSize]byte
 
+	// Buffers owned by the receive loop (recv and everything it calls), which
+	// runs on one goroutine at a time, like headerBuf. They are reused from one
+	// frame to the next.
+	//
+	// recvCompressed holds a compressed v4 frame body until it is decompressed
+	// into the frame's framer.
+	recvCompressed scratchBuffer
+	// segments reads v5 segments.
+	segments segmentReader
+	// segmentFrames reads the frames of a self-contained v5 segment.
+	segmentFrames bytes.Reader
+
+	// readFramers and writeFramers recycle the framers of responses and of
+	// requests; see initFramerPools.
+	readFramers  *framerPool
+	writeFramers *framerPool
+
 	streams *streams.IDGenerator
 	mu      sync.Mutex
 	// calls stores a map from stream ID to callReq.
@@ -303,6 +320,7 @@ func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *
 		requestTimeout: cfg.ConnectTimeout,
 		target:         target,
 	}
+	c.initFramerPools()
 
 	if err := c.init(ctx, dialedHost); err != nil {
 		cancel()
@@ -314,6 +332,15 @@ func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *
 	}
 
 	return c, nil
+}
+
+// initFramerPools creates the pools that recycle the connection's framers.
+// Each framer they hand out uses the connection's compressor at that time,
+// since the handshake drops it if the server does not support it.
+func (c *Conn) initFramerPools() {
+	compressor := func() Compressor { return c.compressor }
+	c.readFramers = newFramerPool(responseFramers, compressor, c.version, c.session.types)
+	c.writeFramers = newFramerPool(requestFramers, compressor, c.version, c.session.types)
 }
 
 func (c *Conn) init(ctx context.Context, dialedHost *DialedHost) error {
@@ -379,7 +406,14 @@ func (s *startupCoordinator) setupConn(ctx context.Context) error {
 	startupCompleted.Store(false)
 
 	startupErr := make(chan error)
+	// readerDone is closed when the reader below returns. The handshake's last
+	// response is handed over before the reader's recv returns: on protocol v5
+	// it may still be finishing the segment that carried it. setupConn waits
+	// for it, so that Conn.serve, started next, is the only goroutine using
+	// the connection's receive buffers.
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		for range s.frameTicker {
 			err := s.conn.recv(ctx, startupCompleted.Load())
 			if err != nil {
@@ -418,6 +452,16 @@ func (s *startupCoordinator) setupConn(ctx context.Context) error {
 		return errors.New("gocql: no response to connection startup within timeout")
 	}
 
+	// The handshake goroutine closes frameTicker once it is done, so the
+	// reader returns as soon as its current recv does. If that recv fails, the
+	// reader reports its error before returning.
+	select {
+	case <-readerDone:
+	case err := <-startupErr:
+		return err
+	case <-ctx.Done():
+		return errors.New("gocql: connection startup did not finish reading within timeout")
+	}
 	return nil
 }
 
@@ -464,6 +508,7 @@ func (s *startupCoordinator) write(ctx context.Context, frame frameBuilder, star
 	if err != nil {
 		return nil, err
 	}
+	defer framer.release()
 
 	return framer.parseFrame()
 }
@@ -712,6 +757,7 @@ func (c *Conn) heartBeat(ctx context.Context) {
 		}
 
 		resp, err := framer.parseFrame()
+		framer.release()
 		if err != nil {
 			// invalid frame
 			failures++
@@ -793,8 +839,9 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader, headerRead *readTi
 		return fmt.Errorf("gocql: frame header stream is beyond call expected bounds: %d", head.stream)
 	} else if head.stream == -1 {
 		// TODO: handle cassandra event frames, we shouldnt get any currently
-		framer := newFramer(c.compressor, c.version, c.session.types)
-		if err := framer.readFrame(r, &head); err != nil {
+		framer := c.readFramers.get()
+		if err := framer.readFrame(r, &head, &c.recvCompressed); err != nil {
+			framer.release()
 			return err
 		}
 		go c.session.handleEvent(framer)
@@ -802,8 +849,9 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader, headerRead *readTi
 	} else if head.stream <= 0 {
 		// reserved stream that we dont use, probably due to a protocol error
 		// or a bug in Cassandra, this should be an error, parse it and return.
-		framer := newFramer(c.compressor, c.version, c.session.types)
-		if err := framer.readFrame(r, &head); err != nil {
+		framer := c.readFramers.get()
+		defer framer.release()
+		if err := framer.readFrame(r, &head, &c.recvCompressed); err != nil {
 			return err
 		}
 
@@ -832,17 +880,20 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader, headerRead *readTi
 		panic(fmt.Sprintf("call has incorrect streamID: got %d expected %d", call.streamID, head.stream))
 	}
 
-	framer := newFramer(c.compressor, c.version, c.session.types)
+	framer := c.readFramers.get()
 
-	err = framer.readFrame(r, &head)
+	err = framer.readFrame(r, &head, &c.recvCompressed)
 
 	// we either, return a response to the caller, the caller timedout, or the
 	// connection has closed. Either way we should never block indefinatly here
 	select {
 	case call.resp <- callResp{framer: framer, err: err}:
+		// The caller owns the framer now.
 	case <-call.timeout:
+		framer.release()
 		c.releaseStream(call)
 	case <-ctx.Done():
+		framer.release()
 	}
 
 	// A body that was not read to its end closes the connection: the rest of
@@ -879,7 +930,7 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 	}
 
 	segmentRead := &readTimes{start: time.Now()}
-	payload, isSelfContained, err := c.readSegment()
+	payload, isSelfContained, err := c.segments.read(c.r, c.compressor)
 	segmentRead.end = time.Now()
 
 	// Restore timeout for subsequent segment reads in multi-segment frames
@@ -907,13 +958,6 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 		return fmt.Errorf("gocql: %d bytes are left in the last segment of a frame", len(r.payload))
 	}
 	return nil
-}
-
-func (c *Conn) readSegment() (payload []byte, isSelfContained bool, err error) {
-	if c.compressor != nil {
-		return readCompressedSegment(c.r, c.compressor)
-	}
-	return readUncompressedSegment(c.r)
 }
 
 // splitFrameReader reads a frame that the server has split into several segments,
@@ -944,7 +988,7 @@ func (r *splitFrameReader) Read(p []byte) (int, error) {
 }
 
 func (r *splitFrameReader) nextSegment() {
-	payload, isSelfContained, err := r.conn.readSegment()
+	payload, isSelfContained, err := r.conn.segments.read(r.conn.r, r.conn.compressor)
 	switch {
 	case err != nil:
 		r.err = fmt.Errorf("gocql: failed to read non self-contained frame: %w", err)
@@ -959,7 +1003,7 @@ func (r *splitFrameReader) nextSegment() {
 
 // processAllFramesInSegment processes the frames of a self-contained segment, which has only whole frames.
 func (c *Conn) processAllFramesInSegment(ctx context.Context, payload []byte, segmentRead *readTimes) error {
-	r := bytes.NewReader(nil)
+	r := &c.segmentFrames
 	for len(payload) > 0 {
 		r.Reset(payload)
 		head, err := readHeader(r, c.headerBuf[:])
@@ -1096,7 +1140,7 @@ type contextWriter interface {
 	//
 	// It returns the number of bytes written from p (0 <= n <= len(p)) and any error that caused the write to stop
 	// early. writeContext must return a non-nil error if it returns n < len(p). writeContext must not modify the
-	// data in p, even temporarily.
+	// data in p, even temporarily, and must not reference p after it returns: the caller reuses p for later frames.
 	writeContext(ctx context.Context, p []byte) (n int, err error)
 }
 
@@ -1330,9 +1374,6 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 		return nil, ErrNoStreams
 	}
 
-	// resp is basically a waiting semaphore protecting the framer
-	framer := newFramer(c.compressor, c.version, c.session.types)
-
 	call := &callReq{
 		timeout:  make(chan struct{}),
 		streamID: stream,
@@ -1351,6 +1392,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 	// since closeWithError can try to write a connection close error to call.resp.
 	// If we don't close(call.timeout) or read from call.resp, closeWithError can deadlock.
 
+	framer := c.writeFramers.get()
 	if tracer != nil {
 		framer.trace()
 	}
@@ -1363,6 +1405,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 
 	err := req.buildFrame(framer, stream)
 	if err != nil {
+		framer.release()
 		// closeWithError will block waiting for this stream to either receive a response
 		// or for us to timeout.
 		close(call.timeout)
@@ -1390,6 +1433,8 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 			bm.addTx(framer.uncompressedBodySize)
 		}
 	}
+	// writeContext keeps no reference to the frame once it returns.
+	framer.release()
 	if err != nil {
 		// closeWithError will block waiting for this stream to either receive a response
 		// or for us to timeout, close the timeout chan here. Im not entirely sure
@@ -1444,6 +1489,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 	case resp := <-call.resp:
 		close(call.timeout)
 		if resp.err != nil {
+			resp.framer.release()
 			if !c.Closed() {
 				// if the connection is closed then we cant release the stream,
 				// this is because the request is still outstanding and we have
@@ -1467,6 +1513,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 		if v := resp.framer.header.version.version(); v != c.version {
 			errProtocol := NewErrProtocol("unexpected protocol version in response: got %d expected %d", v, c.version)
 			responseFrame, err := resp.framer.parseFrame()
+			resp.framer.release()
 			if err != nil {
 				c.logger.Warning("Framer error while attempting to parse potential protocol error.",
 					NewLogFieldError("err", err))
@@ -1596,6 +1643,7 @@ func (c *Conn) prepareStatementWithMetrics(ctx context.Context, stmt string, tra
 				c.session.stmtsLRU.remove(stmtCacheKey)
 				return
 			}
+			defer framer.release()
 
 			frame, err := framer.parseFrame()
 			if err != nil {
@@ -1613,8 +1661,7 @@ func (c *Conn) prepareStatementWithMetrics(ctx context.Context, stmt string, tra
 			switch x := frame.(type) {
 			case *resultPreparedFrame:
 				flight.preparedStatment = &preparedStatment{
-					// defensively copy as we will recycle the underlying buffer after we
-					// return.
+					// copy, as the framer's buffer is recycled once we return
 					id:               copyBytes(x.preparedID),
 					resultMetadataID: copyBytes(x.resultMetadataID),
 					// the type info's should _not_ have a reference to the framers read buffer,
@@ -1852,6 +1899,7 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 
 	resp, err := framer.parseFrame()
 	if err != nil {
+		framer.release()
 		iter.err = err
 		return iter
 	}
@@ -1928,6 +1976,7 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, q *internalQuery, bm
 		// is not consistent with regards to its schema.
 		return iter
 	case *RequestErrUnprepared:
+		framer.release()
 		stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, qryOpts.stmt)
 		c.session.stmtsLRU.evictPreparedID(stmtCacheKey, x.StatementId)
 		return c.executeQueryWithMetrics(ctx, q, bm)
@@ -1971,6 +2020,7 @@ func (c *Conn) UseKeyspace(keyspace string) error {
 	if err != nil {
 		return err
 	}
+	defer framer.release()
 
 	resp, err := framer.parseFrame()
 	if err != nil {
@@ -2133,6 +2183,7 @@ func (c *Conn) executeBatchWithMetrics(ctx context.Context, b *internalBatch, bm
 		iter.framer = framer
 		return iter
 	case *RequestErrUnprepared:
+		framer.release()
 		stmt, found := stmts[string(x.StatementId)]
 		if found {
 			key := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, stmt)

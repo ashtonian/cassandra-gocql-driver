@@ -1639,6 +1639,10 @@ func (q *Query) WithNowInSeconds(now int) *Query {
 // database during the iteration if paging was enabled.
 //
 // It also contains metadata about the request that can be accessed by Iter.Keyspace(), Iter.Table(), Iter.Attempts(), Iter.Latency().
+//
+// An Iter is not safe for concurrent use. In particular, Close must not be
+// called while another goroutine is scanning: the response buffer is reused
+// once the Iter is closed.
 type Iter struct {
 	err     error
 	pos     int
@@ -1747,6 +1751,7 @@ func (is *iterScanner) Next() bool {
 
 	if iter.pos >= iter.numRows {
 		if iter.next != nil {
+			iter.releaseFramer()
 			is.iter = iter.next.fetch()
 			return is.Next()
 		}
@@ -1853,6 +1858,7 @@ func (iter *Iter) nextRowPage() bool {
 		if iter.next == nil {
 			return false
 		}
+		iter.releaseFramer()
 		*iter = *iter.next.fetch()
 	}
 	return iter.err == nil
@@ -1971,7 +1977,8 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 }
 
 // GetCustomPayload returns any parsed custom payload results if given in the
-// response from Cassandra. Note that the result is not a copy.
+// response from Cassandra. The values are copies, so they stay valid after the
+// Iter is closed.
 //
 // This additional feature of CQL Protocol v4
 // allows additional results and query information to be returned by
@@ -1998,12 +2005,17 @@ func (iter *Iter) Warnings() []string {
 // the query or the iteration.
 func (iter *Iter) Close() error {
 	if atomic.CompareAndSwapInt32(&iter.closed, 0, 1) {
-		if iter.framer != nil {
-			iter.framer = nil
-		}
+		iter.releaseFramer()
 	}
 
 	return iter.err
+}
+
+// releaseFramer recycles the framer holding the current page once its rows
+// are no longer needed.
+func (iter *Iter) releaseFramer() {
+	iter.framer.release()
+	iter.framer = nil
 }
 
 // WillSwitchPage detects if iterator reached end of current page

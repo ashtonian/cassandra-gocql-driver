@@ -104,7 +104,7 @@ func (s LZ4Compressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, er
 	}
 	uncompressedLength := binary.BigEndian.Uint32(src[:dataLengthSize])
 	if uncompressedLength == 0 {
-		return nil, nil
+		return dst, nil
 	}
 	block := src[dataLengthSize:]
 	if err := checkUncompressedLength(uncompressedLength, len(block)); err != nil {
@@ -132,7 +132,7 @@ func (s LZ4Compressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 
 func (s LZ4Compressor) AppendDecompressed(dst, src []byte, uncompressedLength uint32) ([]byte, error) {
 	if uncompressedLength == 0 {
-		return nil, nil
+		return dst, nil
 	}
 	if err := checkUncompressedLength(uncompressedLength, len(src)); err != nil {
 		return nil, err
