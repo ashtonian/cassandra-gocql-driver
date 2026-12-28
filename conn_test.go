@@ -45,6 +45,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1191,6 +1192,13 @@ func (srv *TestServer) closeWatch() {
 	srv.closeLocked()
 }
 
+// isClientClosed reports whether reading from a client failed because it closed
+// the connection. A client that closes it before it has read a response, as a
+// session does with the requests it abandons in Close, resets the connection.
+func isClientClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+}
+
 func (srv *TestServer) serve() {
 	defer srv.listen.Close()
 	for !srv.isClosed() {
@@ -1210,7 +1218,7 @@ func (srv *TestServer) serve() {
 				if useProtoV5 && startupCompleted {
 					frame, _, err := readUncompressedSegment(conn)
 					if err != nil {
-						if errors.Is(err, io.EOF) {
+						if isClientClosed(err) {
 							return
 						}
 						srv.errorLocked(err)
@@ -1221,7 +1229,7 @@ func (srv *TestServer) serve() {
 
 				framer, err := srv.readFrame(reader)
 				if err != nil {
-					if err == io.EOF {
+					if isClientClosed(err) {
 						return
 					}
 					srv.errorLocked(err)
